@@ -1,7 +1,10 @@
 from __future__ import annotations
 
 import math
-from collections.abc import Iterable, Sequence
+import re
+from collections.abc import Iterable, Mapping, Sequence
+from datetime import datetime, timezone
+from email.utils import parsedate_to_datetime
 
 from google import genai
 from google.genai import errors, types
@@ -14,6 +17,8 @@ DEFAULT_EMBEDDING_DIMENSIONS = 1536
 TASK_TYPE_DOCUMENT = "RETRIEVAL_DOCUMENT"
 TASK_TYPE_QUERY = "RETRIEVAL_QUERY"
 
+_RETRY_DELAY_DURATION_RE = re.compile(r"^\s*([+-]?\d+(?:\.\d+)?)\s*(s|ms)?\s*$")
+
 
 class EmbeddingError(Exception):
     """Raised when embedding configuration, inputs, or responses fail validation."""
@@ -24,10 +29,12 @@ class EmbeddingError(Exception):
         *,
         status_code: int | None = None,
         retryable: bool | None = None,
+        retry_after_seconds: float | None = None,
     ) -> None:
         super().__init__(message)
         self.status_code = status_code
         self.retryable = retryable
+        self.retry_after_seconds = retry_after_seconds
 
 
 class GeminiEmbeddingProvider:
@@ -101,10 +108,13 @@ class GeminiEmbeddingProvider:
             )
         except errors.APIError as exc:
             status_code = _extract_api_status_code(exc)
+            is_retryable = _is_retryable_api_error(exc, status_code)
+            retry_after_seconds = _extract_retry_after_seconds(exc) if is_retryable else None
             raise EmbeddingError(
                 f"Gemini embedding request failed ({type(exc).__name__}, code={exc.code}).",
                 status_code=status_code,
-                retryable=_is_retryable_api_error(exc, status_code),
+                retryable=is_retryable,
+                retry_after_seconds=retry_after_seconds,
             ) from None
         except (TimeoutError, ConnectionError) as exc:
             raise EmbeddingError(
@@ -167,6 +177,108 @@ def _is_retryable_api_error(exc: errors.APIError, status_code: int | None) -> bo
     }:
         return True
     return False
+
+
+def _extract_retry_after_seconds(exc: errors.APIError) -> float | None:
+    """Safely extract non-negative retry delay seconds from HTTP Retry-After or Google RetryInfo."""
+    candidates: list[float] = []
+
+    http_delay = _parse_http_retry_after(getattr(exc, "response", None))
+    if http_delay is not None:
+        candidates.append(http_delay)
+
+    rpc_delay = _parse_retry_info_delay(getattr(exc, "details", None))
+    if rpc_delay is not None:
+        candidates.append(rpc_delay)
+
+    return max(candidates) if candidates else None
+
+
+def _parse_http_retry_after(response: object) -> float | None:
+    headers = getattr(response, "headers", None)
+    if headers is None:
+        return None
+
+    raw_value: object = None
+    if isinstance(headers, Mapping):
+        for key, value in headers.items():
+            if isinstance(key, str) and key.lower() == "retry-after":
+                raw_value = value
+                break
+    elif callable(getattr(headers, "get", None)):
+        raw_value = headers.get("retry-after") or headers.get("Retry-After")
+
+    if not isinstance(raw_value, str) or not raw_value.strip():
+        return None
+
+    text = raw_value.strip()
+    try:
+        numeric = float(text)
+    except ValueError:
+        numeric = None
+
+    if numeric is not None:
+        if math.isfinite(numeric) and numeric >= 0:
+            return numeric
+        return None
+
+    try:
+        parsed_dt = parsedate_to_datetime(text)
+    except (TypeError, ValueError, IndexError, OverflowError):
+        return None
+
+    if parsed_dt.tzinfo is None:
+        parsed_dt = parsed_dt.replace(tzinfo=timezone.utc)
+    delta = (parsed_dt.astimezone(timezone.utc) - datetime.now(timezone.utc)).total_seconds()
+    if math.isfinite(delta):
+        return max(0.0, delta)
+    return None
+
+
+def _parse_retry_info_delay(details: object) -> float | None:
+    if not isinstance(details, Mapping):
+        return None
+
+    nested_error = details.get("error")
+    detail_entries: object = None
+    if isinstance(nested_error, Mapping):
+        detail_entries = nested_error.get("details")
+    if detail_entries is None:
+        detail_entries = details.get("details")
+    if not isinstance(detail_entries, Sequence) or isinstance(detail_entries, (str, bytes)):
+        return None
+
+    parsed_delays: list[float] = []
+    for entry in detail_entries:
+        if not isinstance(entry, Mapping):
+            continue
+        type_url = entry.get("@type")
+        if not isinstance(type_url, str) or not type_url.endswith("RetryInfo"):
+            continue
+        seconds = _parse_duration_seconds(entry.get("retryDelay"))
+        if seconds is not None:
+            parsed_delays.append(seconds)
+
+    return max(parsed_delays) if parsed_delays else None
+
+
+def _parse_duration_seconds(raw_delay: object) -> float | None:
+    if isinstance(raw_delay, bool):
+        return None
+    if isinstance(raw_delay, (int, float)):
+        return float(raw_delay) if math.isfinite(raw_delay) and raw_delay >= 0 else None
+    if not isinstance(raw_delay, str):
+        return None
+
+    match = _RETRY_DELAY_DURATION_RE.match(raw_delay)
+    if match is None:
+        return None
+
+    amount = float(match.group(1))
+    unit = match.group(2) or "s"
+    if not math.isfinite(amount) or amount < 0:
+        return None
+    return amount / 1000.0 if unit == "ms" else amount
 
 
 def _validate_non_blank_text(text: str, *, index: int | None = None) -> None:

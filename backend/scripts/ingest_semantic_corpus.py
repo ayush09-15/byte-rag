@@ -14,6 +14,9 @@ if str(BACKEND_DIR) not in sys.path:
 from app.embeddings.gemini import EmbeddingError  # noqa: E402
 from app.embeddings.pipeline import (  # noqa: E402
     DEFAULT_EMBEDDING_BATCH_SIZE,
+    DEFAULT_INTER_BATCH_DELAY_SECONDS,
+    DEFAULT_MAX_BACKOFF_SECONDS,
+    DEFAULT_MAX_RETRY_AFTER_SECONDS,
     DEFAULT_MAX_RETRIES,
     BatchFailure,
     EmbeddingPipelineError,
@@ -84,6 +87,27 @@ def _build_parser() -> argparse.ArgumentParser:
         type=int,
         default=DEFAULT_MAX_RETRIES,
         help=f"Max retries for transient Gemini embedding failures (default: {DEFAULT_MAX_RETRIES}).",
+    )
+    parser.add_argument(
+        "--max-backoff",
+        type=float,
+        default=DEFAULT_MAX_BACKOFF_SECONDS,
+        help=f"Maximum total local retry backoff in seconds, including jitter (default: {DEFAULT_MAX_BACKOFF_SECONDS}).",
+    )
+    parser.add_argument(
+        "--max-retry-after",
+        type=float,
+        default=DEFAULT_MAX_RETRY_AFTER_SECONDS,
+        help=(
+            "Maximum accepted server retry delay in seconds before deferring the batch "
+            f"(default: {DEFAULT_MAX_RETRY_AFTER_SECONDS})."
+        ),
+    )
+    parser.add_argument(
+        "--inter-batch-delay",
+        type=float,
+        default=DEFAULT_INTER_BATCH_DELAY_SECONDS,
+        help=f"Delay in seconds between consecutive embedding batches (default: {DEFAULT_INTER_BATCH_DELAY_SECONDS}).",
     )
     return parser
 
@@ -198,6 +222,9 @@ def main(argv: Sequence[str] | None = None) -> int:
             embedding_batch_size=args.embedding_batch_size,
             upsert_batch_size=args.upsert_batch_size,
             max_retries=args.max_retries,
+            max_backoff_seconds=args.max_backoff,
+            max_retry_after_seconds=args.max_retry_after,
+            inter_batch_delay_seconds=args.inter_batch_delay,
             skip_failed=args.allow_partial,
             dry_run=args.dry_run,
             on_embedding_progress=None if args.dry_run else _on_progress,
