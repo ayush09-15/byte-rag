@@ -1,0 +1,134 @@
+from __future__ import annotations
+
+import math
+from collections.abc import Iterable, Sequence
+
+from google import genai
+from google.genai import errors, types
+
+from app.core.config import Settings, get_settings
+from app.schemas.chunk import EvidenceChunk
+
+DEFAULT_EMBEDDING_MODEL = "gemini-embedding-001"
+DEFAULT_EMBEDDING_DIMENSIONS = 1536
+TASK_TYPE_DOCUMENT = "RETRIEVAL_DOCUMENT"
+TASK_TYPE_QUERY = "RETRIEVAL_QUERY"
+
+
+class EmbeddingError(Exception):
+    """Raised when embedding configuration, inputs, or responses fail validation."""
+
+
+class GeminiEmbeddingProvider:
+    """Generates document and query embeddings using Google Gemini."""
+
+    def __init__(
+        self,
+        settings: Settings | None = None,
+        *,
+        model: str = DEFAULT_EMBEDDING_MODEL,
+        dimensions: int = DEFAULT_EMBEDDING_DIMENSIONS,
+        client: genai.Client | None = None,
+    ) -> None:
+        if not isinstance(model, str) or not model.strip():
+            raise EmbeddingError("Embedding model name must not be empty.")
+        if isinstance(dimensions, bool) or not isinstance(dimensions, int) or dimensions <= 0:
+            raise EmbeddingError("Embedding dimensions must be a positive integer.")
+
+        self.model = model.strip()
+        self.dimensions = dimensions
+
+        if client is not None:
+            self._client = client
+            return
+
+        resolved_settings = settings if settings is not None else get_settings()
+        if resolved_settings.google_api_key is None:
+            raise EmbeddingError("GOOGLE_API_KEY is not configured.")
+
+        api_key = resolved_settings.google_api_key.get_secret_value().strip()
+        if not api_key:
+            raise EmbeddingError("GOOGLE_API_KEY is empty.")
+
+        self._client = genai.Client(api_key=api_key)
+
+    def embed_document(self, text: str) -> list[float]:
+        """Generate an embedding vector for a single document text."""
+        _validate_non_blank_text(text)
+        return self._embed_batch([text], task_type=TASK_TYPE_DOCUMENT)[0]
+
+    def embed_documents(self, texts: Iterable[str]) -> list[list[float]]:
+        """Generate embedding vectors for one or more document texts."""
+        text_list = list(texts)
+        if not text_list:
+            raise EmbeddingError("Document texts must not be empty.")
+        for idx, text in enumerate(text_list):
+            _validate_non_blank_text(text, index=idx)
+        return self._embed_batch(text_list, task_type=TASK_TYPE_DOCUMENT)
+
+    def embed_chunks(self, chunks: Sequence[EvidenceChunk] | Iterable[EvidenceChunk]) -> list[list[float]]:
+        """Generate document embedding vectors for semantic EvidenceChunk records."""
+        chunk_list = list(chunks)
+        if not chunk_list:
+            raise EmbeddingError("Evidence chunks must not be empty.")
+        return self.embed_documents(chunk.content for chunk in chunk_list)
+
+    def embed_query(self, query: str) -> list[float]:
+        """Generate an embedding vector for a single retrieval query."""
+        _validate_non_blank_text(query)
+        return self._embed_batch([query], task_type=TASK_TYPE_QUERY)[0]
+
+    def _embed_batch(self, texts: list[str], *, task_type: str) -> list[list[float]]:
+        try:
+            response = self._client.models.embed_content(
+                model=self.model,
+                contents=texts,
+                config=types.EmbedContentConfig(
+                    task_type=task_type,
+                    output_dimensionality=self.dimensions,
+                ),
+            )
+        except errors.APIError as exc:
+            raise EmbeddingError(
+                f"Gemini embedding request failed ({type(exc).__name__}, code={exc.code})."
+            ) from None
+        except Exception as exc:  # noqa: BLE001
+            raise EmbeddingError(
+                f"Unexpected error during Gemini embedding request ({type(exc).__name__})."
+            ) from None
+
+        embeddings = getattr(response, "embeddings", None)
+        if not embeddings or len(embeddings) != len(texts):
+            actual_count = 0 if not embeddings else len(embeddings)
+            raise EmbeddingError(
+                f"Expected {len(texts)} embedding(s), got {actual_count}."
+            )
+
+        vectors: list[list[float]] = []
+        for idx, item in enumerate(embeddings):
+            values = getattr(item, "values", None)
+            if values is None or len(values) != self.dimensions:
+                actual_dim = 0 if values is None else len(values)
+                raise EmbeddingError(
+                    f"Embedding at index {idx} has dimension {actual_dim}; expected {self.dimensions}."
+                )
+
+            vector: list[float] = []
+            for value in values:
+                if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value):
+                    raise EmbeddingError(
+                        f"Embedding at index {idx} contains non-finite or non-numeric values."
+                    )
+                vector.append(float(value))
+            vectors.append(vector)
+
+        return vectors
+
+
+def _validate_non_blank_text(text: str, *, index: int | None = None) -> None:
+    if not isinstance(text, str) or not text.strip():
+        if index is None:
+            raise EmbeddingError("Input text must not be empty or whitespace-only.")
+        raise EmbeddingError(
+            f"Input text at index {index} must not be empty or whitespace-only."
+        )
