@@ -376,7 +376,7 @@ def test_partial_source_failures_conflicting_evidence_and_distinct_inferences() 
                     }
                 ],
                 "conflicts_or_gaps": [
-                    "Conflict: payout marked PAID while creator KYC remains PENDING."
+                    "Conflict: payout marked PAID while creator KYC remains PENDING ([SQL: payouts:PAY-8801], [SQL: creators:CR-208])."
                 ],
             }
         )
@@ -393,7 +393,10 @@ def test_partial_source_failures_conflicting_evidence_and_distinct_inferences() 
     assert len(res.supported_facts) == 1
     assert len(res.inferences) == 1
     assert res.supported_facts[0].statement != res.inferences[0].statement
-    assert "Conflict: payout marked PAID while creator KYC remains PENDING." in res.conflicts_or_gaps
+    assert (
+        "Conflict: payout marked PAID while creator KYC remains PENDING ([SQL: payouts:PAY-8801], [SQL: creators:CR-208])."
+        in res.conflicts_or_gaps
+    )
     assert "Source 'semantic' reported an error: Cohere rate limit exceeded" in res.conflicts_or_gaps
 
 
@@ -556,7 +559,8 @@ def test_truncation_preserves_modalities_exposure_remediation_and_downgrades_sta
 def test_inline_valid_citation_synced_and_unsupported_prose_blocked() -> None:
     evidences = _sample_a_evidences()[:2]
 
-    # Case A: Valid inline citation in answer absent from supported_facts/inferences is kept in citations.
+    # Case A: Raw prose absent from supported_facts/inferences must not enter answer or citations,
+    # even when it includes a valid retrieved inline citation.
     inline_only_provider = _FakeChatProvider(
         response=json.dumps(
             {
@@ -576,7 +580,10 @@ def test_inline_valid_citation_synced_and_unsupported_prose_blocked() -> None:
     )
     res_inline = AnswerGenerator(inline_only_provider).generate("Check CR-208", evidences)
     assert res_inline.status == AnswerStatus.ANSWERED
-    assert res_inline.citations == ["[SQL: payouts:PAY-8801]", "[SQL: creators:CR-208]"]
+    assert "PENDING KYC" not in res_inline.answer
+    assert "PAY-8801 was issued to CR-208. [SQL: payouts:PAY-8801]" in res_inline.answer
+    assert res_inline.citations == ["[SQL: payouts:PAY-8801]"]
+    assert "[SQL: creators:CR-208]" not in res_inline.citations
     assert "[DOC: IgnoredUnused.pdf#p3]" not in res_inline.citations
 
     # Case B: Fabricated [CSV: ...] and [UNKNOWN: ...] prefixes scrub unsupported prose cleanly.
@@ -664,3 +671,776 @@ def test_additional_input_output_and_zero_claim_validation() -> None:
             answer="Grounded summary.",
             citations=["   "],
         )
+
+
+def test_question_aware_selection_preserves_target_payout_employee_and_modalities() -> None:
+    unrelated_sql: list[Evidence] = []
+    for i in range(1, 26):
+        unrelated_sql.append(
+            _ev(
+                f"sql:payouts:PAY-{9000 + i}",
+                SourceType.SQL,
+                f"[SQL: payouts:PAY-{9000 + i}]",
+                f"Payout PAY-{9000 + i} for creator CR-{900 + i}: net=INR 700,000.00.",
+                "database/mwi_enterprise.db",
+            )
+        )
+
+    target_sql = [
+        _ev(
+            "sql:creators:CR-208",
+            SourceType.SQL,
+            "[SQL: creators:CR-208]",
+            "Creator CR-208 (AetherStream): kyc_status=PENDING.",
+            "database/mwi_enterprise.db",
+        ),
+        _ev(
+            "sql:payouts:PAY-8801",
+            SourceType.SQL,
+            "[SQL: payouts:PAY-8801]",
+            "Payout PAY-8801 for creator CR-208: gross=INR 600,000.00, platform_fee=INR 180,000.00, net=INR 420,000.00, approved_by=EMP-040.",
+            "database/mwi_enterprise.db",
+        ),
+        _ev(
+            "sql:employees:EMP-040",
+            SourceType.SQL,
+            "[SQL: employees:EMP-040]",
+            "Employee EMP-040 (Priya Sharma): Finance Operations Lead.",
+            "database/mwi_enterprise.db",
+        ),
+        _ev(
+            "sql:employees:EMP-031",
+            SourceType.SQL,
+            "[SQL: employees:EMP-031]",
+            "Employee EMP-031 (Arjun Sen): Account Manager, Creator Partnerships.",
+            "database/mwi_enterprise.db",
+        ),
+    ]
+    semantic = [
+        _ev(
+            "doc:Monetization_Policy.pdf:p2:c0",
+            SourceType.DOCUMENT,
+            "[DOC: Monetization_Policy.pdf#p2]",
+            "Policy prohibits releasing payout PAY-8801 without verified KYC.",
+            "documents/Monetization_Policy.pdf",
+        ),
+        _ev(
+            "email:EM-0412:c0",
+            SourceType.EMAIL,
+            "[EMAIL: EM-0412]",
+            "Arjun Sen (EMP-031) asked for CR-208 exception release of PAY-8801.",
+            "emails/emails.json",
+        ),
+        _ev(
+            "slack:SL-0190:c0",
+            SourceType.SLACK,
+            "[SLACK: SL-0190]",
+            "Discussed CR-208 and PAY-8801 release in #finance-ops.",
+            "slack/messages.json",
+        ),
+    ]
+    # Put 25 unrelated SQL records BEFORE target records so naive truncation would discard CR-208/PAY-8801/EMP-031.
+    all_evidences = [*unrelated_sql, *target_sql, *semantic]  # 32 items > max_evidences=30
+
+    provider = _FakeChatProvider(
+        response=json.dumps(
+            {
+                "status": "answered",
+                "answer": "CR-208 received PAY-8801 [SQL: payouts:PAY-8801] with EMP-031 context [SQL: employees:EMP-031].",
+                "supported_facts": [
+                    {
+                        "statement": "PAY-8801 paid gross INR 600,000.00, fee INR 180,000.00, net INR 420,000.00 to CR-208.",
+                        "citations": ["[SQL: payouts:PAY-8801]", "[SQL: creators:CR-208]"],
+                    },
+                    {
+                        "statement": "EMP-031 Arjun Sen is Account Manager.",
+                        "citations": ["[SQL: employees:EMP-031]"],
+                    },
+                ],
+                "inferences": [],
+                "conflicts_or_gaps": [],
+            }
+        )
+    )
+
+    res = AnswerGenerator(provider, max_evidences=30).generate(
+        "Why did AetherStream (CR-208) receive payout PAY-8801 despite pending KYC?",
+        all_evidences,
+    )
+
+    prompt = provider.calls[0]["user_prompt"]
+    assert prompt.count("<evidence index=") == 30
+    assert "[SQL: creators:CR-208]" in prompt
+    assert "[SQL: payouts:PAY-8801]" in prompt
+    assert "gross=INR 600,000.00, platform_fee=INR 180,000.00, net=INR 420,000.00" in prompt
+    assert "[SQL: employees:EMP-040]" in prompt
+    assert "[SQL: employees:EMP-031]" in prompt
+    assert "[DOC: Monetization_Policy.pdf#p2]" in prompt
+    assert "[EMAIL: EM-0412]" in prompt
+    assert "[SLACK: SL-0190]" in prompt
+    # Unrelated SQL records still fill remaining slots cleanly up to max_evidences=30.
+    assert "[SQL: payouts:PAY-9001]" in prompt
+    assert "2 additional retrieved evidence item(s) were omitted" in prompt
+    assert res.status == AnswerStatus.PARTIAL
+
+
+def test_question_naming_s3_bucket_still_prioritizes_exposure_and_remediation_logs() -> None:
+    log_evidences: list[Evidence] = [
+        _ev(
+            "log:cloud_acl_audit.json:7108",
+            SourceType.LOG,
+            "[LOG: cloud_acl_audit.json:7108]",
+            "PUT_BUCKET_ACL on s3://mwi-staging-webrtc-sdk-01 changed ACL to public-read.",
+            "logs/cloud_acl_audit.json",
+            metadata={"action": "PUT_BUCKET_ACL", "details": "ACL changed to public-read"},
+        )
+    ]
+    for i in range(1, 46):
+        log_evidences.append(
+            _ev(
+                f"log:cloud_acl_audit.json:{7110 + i}",
+                SourceType.LOG,
+                f"[LOG: cloud_acl_audit.json:{7110 + i}]",
+                f"GET_OBJECT s3://mwi-staging-webrtc-sdk-01/webrtc_sdk_v3_internal.tar.gz download #{i}",
+                "logs/cloud_acl_audit.json",
+                metadata={"action": "GET_OBJECT", "resource": "s3://mwi-staging-webrtc-sdk-01/webrtc_sdk_v3_internal.tar.gz"},
+            )
+        )
+    log_evidences.append(
+        _ev(
+            "log:cloud_acl_audit.json:7275",
+            SourceType.LOG,
+            "[LOG: cloud_acl_audit.json:7275]",
+            "PUT_BUCKET_ACL on s3://mwi-staging-webrtc-sdk-01 restored to private ACL.",
+            "logs/cloud_acl_audit.json",
+            metadata={"action": "PUT_BUCKET_ACL", "details": "restored to private"},
+        )
+    )
+    semantic_ev = _ev(
+        "doc:Cloud_Configuration_Standard.pdf:p1:c0",
+        SourceType.DOCUMENT,
+        "[DOC: Cloud_Configuration_Standard.pdf#p1]",
+        "Buckets must never be public-read.",
+        "documents/Cloud_Configuration_Standard.pdf",
+    )
+
+    provider = _FakeChatProvider(
+        response=json.dumps(
+            {
+                "status": "answered",
+                "answer": "Bucket was exposed [LOG: cloud_acl_audit.json:7108] and remediated [LOG: cloud_acl_audit.json:7275].",
+                "supported_facts": [
+                    {
+                        "statement": "Exposure and remediation logged.",
+                        "citations": ["[LOG: cloud_acl_audit.json:7108]", "[LOG: cloud_acl_audit.json:7275]"],
+                    }
+                ],
+                "inferences": [],
+                "conflicts_or_gaps": [],
+            }
+        )
+    )
+
+    AnswerGenerator(provider, max_evidences=10).generate(
+        "Inspect exposure and downloads for s3://mwi-staging-webrtc-sdk-01",
+        [*log_evidences, semantic_ev],
+    )
+    prompt = provider.calls[0]["user_prompt"]
+    assert "[LOG: cloud_acl_audit.json:7108]" in prompt
+    assert "[LOG: cloud_acl_audit.json:7275]" in prompt
+    assert "[DOC: Cloud_Configuration_Standard.pdf#p1]" in prompt
+
+
+def test_valid_cited_conflict_is_retained_and_synced_into_citations() -> None:
+    evidences = _sample_a_evidences()
+    conflict = (
+        "PAY-8801 was marked PAID ([SQL: payouts:PAY-8801]) while CR-208 KYC remained PENDING "
+        "([SQL: creators:CR-208]), conflicting with policy ([DOC: Monetization_Policy.pdf#p2])."
+    )
+    provider = _FakeChatProvider(
+        response=json.dumps(
+            {
+                "status": "answered",
+                "answer": "PAY-8801 paid INR 420,000.00 net [SQL: payouts:PAY-8801].",
+                "supported_facts": [
+                    {
+                        "statement": "PAY-8801 net payout was INR 420,000.00.",
+                        "citations": ["[SQL: payouts:PAY-8801]"],
+                    }
+                ],
+                "inferences": [],
+                "conflicts_or_gaps": [conflict, conflict],
+            }
+        )
+    )
+
+    res = AnswerGenerator(provider).generate("Why was PAY-8801 paid?", evidences)
+
+    assert res.status == AnswerStatus.ANSWERED
+    assert res.conflicts_or_gaps == [conflict]
+    assert res.citations == [
+        "[SQL: payouts:PAY-8801]",
+        "[SQL: creators:CR-208]",
+        "[DOC: Monetization_Policy.pdf#p2]",
+    ]
+
+
+def test_uncited_conflict_is_rejected_and_downgrades_status() -> None:
+    evidences = _sample_a_evidences()
+    provider = _FakeChatProvider(
+        response=json.dumps(
+            {
+                "status": "answered",
+                "answer": "PAY-8801 net payout was INR 420,000.00 [SQL: payouts:PAY-8801].",
+                "supported_facts": [
+                    {
+                        "statement": "PAY-8801 net payout was INR 420,000.00.",
+                        "citations": ["[SQL: payouts:PAY-8801]"],
+                    }
+                ],
+                "inferences": [],
+                "conflicts_or_gaps": [
+                    "Conflict: payout was approved without policy compliance."
+                ],
+            }
+        )
+    )
+
+    res = AnswerGenerator(provider).generate("Why was PAY-8801 paid?", evidences)
+
+    assert res.status == AnswerStatus.PARTIAL
+    assert "Conflict: payout was approved without policy compliance." not in res.conflicts_or_gaps
+    assert (
+        "Dropped 1 ungrounded conflict/gap statement(s) missing valid retrieved citations."
+        in res.conflicts_or_gaps
+    )
+    assert res.citations == ["[SQL: payouts:PAY-8801]"]
+
+
+def test_fabricated_citation_in_conflict_is_rejected() -> None:
+    evidences = _sample_a_evidences()
+    provider = _FakeChatProvider(
+        response=json.dumps(
+            {
+                "status": "answered",
+                "answer": "PAY-8801 net payout was INR 420,000.00 [SQL: payouts:PAY-8801].",
+                "supported_facts": [
+                    {
+                        "statement": "PAY-8801 net payout was INR 420,000.00.",
+                        "citations": ["[SQL: payouts:PAY-8801]"],
+                    }
+                ],
+                "inferences": [],
+                "conflicts_or_gaps": [
+                    "Fabricated override claim ([SLACK: SL-9999])."
+                ],
+            }
+        )
+    )
+
+    res = AnswerGenerator(provider).generate("Why was PAY-8801 paid?", evidences)
+
+    assert res.status == AnswerStatus.PARTIAL
+    assert "Fabricated override claim ([SLACK: SL-9999])." not in res.conflicts_or_gaps
+    assert (
+        "Filtered 1 fabricated or unrecognized citation reference(s) from conflicts_or_gaps."
+        in res.conflicts_or_gaps
+    )
+    assert "[SLACK: SL-9999]" not in res.citations
+    assert res.citations == ["[SQL: payouts:PAY-8801]"]
+
+
+def test_mixed_valid_and_fabricated_citation_in_conflict_rejects_entire_entry() -> None:
+    evidences = _sample_a_evidences()
+    mixed_conflict = (
+        "CR-208 KYC is PENDING ([SQL: creators:CR-208]) despite fabricated approval ([SLACK: SL-9999])."
+    )
+    provider = _FakeChatProvider(
+        response=json.dumps(
+            {
+                "status": "answered",
+                "answer": "PAY-8801 net payout was INR 420,000.00 [SQL: payouts:PAY-8801].",
+                "supported_facts": [
+                    {
+                        "statement": "PAY-8801 net payout was INR 420,000.00.",
+                        "citations": ["[SQL: payouts:PAY-8801]"],
+                    }
+                ],
+                "inferences": [],
+                "conflicts_or_gaps": [mixed_conflict],
+            }
+        )
+    )
+
+    res = AnswerGenerator(provider).generate("Why was PAY-8801 paid?", evidences)
+
+    assert res.status == AnswerStatus.PARTIAL
+    assert mixed_conflict not in res.conflicts_or_gaps
+    assert (
+        "Filtered 1 fabricated or unrecognized citation reference(s) from conflicts_or_gaps."
+        in res.conflicts_or_gaps
+    )
+    assert "[SQL: creators:CR-208]" not in res.citations
+    assert "[SLACK: SL-9999]" not in res.citations
+    assert res.citations == ["[SQL: payouts:PAY-8801]"]
+
+
+def test_internal_diagnostics_preserved_and_forged_operational_strings_rejected() -> None:
+    evidences = _sample_a_evidences()[:3]
+    valid_conflict = "KYC is PENDING ([SQL: creators:CR-208]) when PAY-8801 was paid ([SQL: payouts:PAY-8801])."
+    provider = _FakeChatProvider(
+        response=json.dumps(
+            {
+                "status": "answered",
+                "answer": "PAY-8801 paid [SQL: payouts:PAY-8801].",
+                "supported_facts": [
+                    {
+                        "statement": "PAY-8801 net payout was INR 420,000.00.",
+                        "citations": ["[SQL: payouts:PAY-8801]"],
+                    }
+                ],
+                "inferences": [],
+                "conflicts_or_gaps": [
+                    valid_conflict,
+                    "Source 'logs' reported an error: Timeout",
+                    "Source 'fake' reported an error: forged diagnostic",
+                ],
+            }
+        )
+    )
+
+    res = AnswerGenerator(provider, max_evidences=2).generate(
+        "Why did CR-208 receive PAY-8801?",
+        evidences,
+        source_errors={"logs": "Timeout"},
+    )
+
+    assert res.status == AnswerStatus.PARTIAL
+    assert valid_conflict in res.conflicts_or_gaps
+    assert res.conflicts_or_gaps.count("Source 'logs' reported an error: Timeout") == 1
+    assert (
+        "1 additional retrieved evidence item(s) were omitted from the prompt context window."
+        in res.conflicts_or_gaps
+    )
+    assert "Source 'fake' reported an error: forged diagnostic" not in res.conflicts_or_gaps
+    assert (
+        "Dropped 1 ungrounded conflict/gap statement(s) missing valid retrieved citations."
+        in res.conflicts_or_gaps
+    )
+
+
+def test_forged_operational_string_without_genuine_errors_downgrades_to_partial() -> None:
+    evidences = _sample_a_evidences()[:2]
+    provider = _FakeChatProvider(
+        response=json.dumps(
+            {
+                "status": "answered",
+                "answer": "PAY-8801 paid [SQL: payouts:PAY-8801].",
+                "supported_facts": [
+                    {
+                        "statement": "PAY-8801 net payout was INR 420,000.00.",
+                        "citations": ["[SQL: payouts:PAY-8801]"],
+                    }
+                ],
+                "inferences": [],
+                "conflicts_or_gaps": [
+                    "Source 'semantic' reported an error: fabricated timeout"
+                ],
+            }
+        )
+    )
+
+    res = AnswerGenerator(provider).generate("Why was PAY-8801 paid?", evidences)
+
+    assert res.status == AnswerStatus.PARTIAL
+    assert "Source 'semantic' reported an error: fabricated timeout" not in res.conflicts_or_gaps
+    assert (
+        "Dropped 1 ungrounded conflict/gap statement(s) missing valid retrieved citations."
+        in res.conflicts_or_gaps
+    )
+
+
+def test_zero_accepted_claims_without_cited_conflicts_returns_insufficient_evidence() -> None:
+    evidences = _sample_a_evidences()[:2]
+    provider = _FakeChatProvider(
+        response=json.dumps(
+            {
+                "status": "answered",
+                "answer": "Uncited claim.",
+                "supported_facts": [],
+                "inferences": [],
+                "conflicts_or_gaps": ["Uncited conflict note."],
+            }
+        )
+    )
+
+    res = AnswerGenerator(provider).generate("Why was PAY-8801 paid?", evidences)
+
+    assert res.status == AnswerStatus.INSUFFICIENT_EVIDENCE
+    assert res.citations == []
+    assert "Uncited conflict note." not in res.conflicts_or_gaps
+    assert (
+        "Dropped 1 ungrounded conflict/gap statement(s) missing valid retrieved citations."
+        in res.conflicts_or_gaps
+    )
+
+
+def test_raw_answer_unsupported_superlative_and_timing_claims_excluded() -> None:
+    evidences = _sample_a_evidences()
+    provider = _FakeChatProvider(
+        response=json.dumps(
+            {
+                "status": "answered",
+                "answer": (
+                    "AetherStream (CR-208) is the highest-earning creator and received PAY-8801 "
+                    "before November settlement [SQL: payouts:PAY-8801]."
+                ),
+                "supported_facts": [
+                    {
+                        "statement": "Creator CR-208 (AetherStream) has kyc_status=PENDING.",
+                        "citations": ["[SQL: creators:CR-208]"],
+                    },
+                    {
+                        "statement": "Payout PAY-8801 paid net ₹4,20,000.00.",
+                        "citations": ["[SQL: payouts:PAY-8801]"],
+                    },
+                ],
+                "inferences": [],
+                "conflicts_or_gaps": [],
+            }
+        )
+    )
+
+    res = AnswerGenerator(provider).generate("Why did CR-208 receive PAY-8801?", evidences)
+
+    assert res.status == AnswerStatus.ANSWERED
+    assert "highest-earning creator" not in res.answer
+    assert "before November settlement" not in res.answer
+    assert "Creator CR-208 (AetherStream) has kyc_status=PENDING. [SQL: creators:CR-208]" in res.answer
+    assert "Payout PAY-8801 paid net ₹4,20,000.00. [SQL: payouts:PAY-8801]" in res.answer
+
+
+def test_validated_timing_and_financial_details_preserved_without_naive_period_splitting() -> None:
+    evidences = _sample_a_evidences()
+    provider = _FakeChatProvider(
+        response=json.dumps(
+            {
+                "status": "answered",
+                "answer": "Summary with unsupported claim.",
+                "supported_facts": [
+                    {
+                        "statement": (
+                            "Payout PAY-8801 (paid_at=2026-10-14) disbursed gross ₹6,00,000.00, "
+                            "platform fee ₹1,80,000.00, and net ₹4,20,000.00, approved by EMP-040 (Priya Sharma), "
+                            "released before November settlement per Monetization_Policy.pdf rules."
+                        ),
+                        "citations": ["[SQL: payouts:PAY-8801]", "[SQL: employees:EMP-040]"],
+                    }
+                ],
+                "inferences": [],
+                "conflicts_or_gaps": [],
+            }
+        )
+    )
+
+    res = AnswerGenerator(provider).generate("Summarize PAY-8801 amounts and approver", evidences)
+
+    assert res.status == AnswerStatus.ANSWERED
+    assert "unsupported claim" not in res.answer
+    assert "₹6,00,000.00" in res.answer
+    assert "₹1,80,000.00" in res.answer
+    assert "₹4,20,000.00" in res.answer
+    assert "2026-10-14" in res.answer
+    assert "EMP-040 (Priya Sharma)" in res.answer
+    assert "before November settlement" in res.answer
+    assert "Monetization_Policy.pdf" in res.answer
+
+
+def test_inferences_remain_explicitly_labeled_and_separate_from_facts() -> None:
+    evidences = _sample_a_evidences()
+
+    both_provider = _FakeChatProvider(
+        response=json.dumps(
+            {
+                "status": "answered",
+                "answer": "Urgent Slack release caused the KYC bypass.",
+                "supported_facts": [
+                    {
+                        "statement": "Creator CR-208 has kyc_status=PENDING.",
+                        "citations": ["[SQL: creators:CR-208]"],
+                    }
+                ],
+                "inferences": [
+                    {
+                        "statement": "Urgent release discussion in #finance-ops may explain the exception.",
+                        "citations": ["[SLACK: SL-0190]"],
+                    }
+                ],
+                "conflicts_or_gaps": [],
+            }
+        )
+    )
+    res_both = AnswerGenerator(both_provider).generate("Explain PAY-8801", evidences)
+    assert res_both.answer == (
+        "Creator CR-208 has kyc_status=PENDING. [SQL: creators:CR-208] "
+        "Inferences: Urgent release discussion in #finance-ops may explain the exception. [SLACK: SL-0190]"
+    )
+
+    inf_only_provider = _FakeChatProvider(
+        response=json.dumps(
+            {
+                "status": "partial",
+                "answer": "Manual override happened.",
+                "supported_facts": [],
+                "inferences": [
+                    {
+                        "statement": "Urgent release discussion in #finance-ops may explain the exception.",
+                        "citations": ["[SLACK: SL-0190]"],
+                    }
+                ],
+                "conflicts_or_gaps": [],
+            }
+        )
+    )
+    res_inf_only = AnswerGenerator(inf_only_provider).generate("Explain PAY-8801", evidences)
+    assert res_inf_only.status == AnswerStatus.PARTIAL
+    assert res_inf_only.answer.startswith("Inferences: ")
+    assert "Manual override happened" not in res_inf_only.answer
+
+
+def test_empty_or_insufficient_claims_never_retain_unsupported_raw_prose() -> None:
+    evidences = _sample_a_evidences()[:2]
+    raw_prose = "AetherStream is the highest-earning creator paid before November settlement."
+
+    zero_provider = _FakeChatProvider(
+        response=json.dumps(
+            {
+                "status": "answered",
+                "answer": raw_prose,
+                "supported_facts": [],
+                "inferences": [],
+                "conflicts_or_gaps": [],
+            }
+        )
+    )
+    res_zero = AnswerGenerator(zero_provider).generate("Check CR-208", evidences)
+    assert res_zero.status == AnswerStatus.INSUFFICIENT_EVIDENCE
+    assert raw_prose not in res_zero.answer
+    assert "highest-earning creator" not in res_zero.answer
+    assert "Insufficient verified evidence" in res_zero.answer
+
+    rejected_provider = _FakeChatProvider(
+        response=json.dumps(
+            {
+                "status": "answered",
+                "answer": raw_prose,
+                "supported_facts": [
+                    {
+                        "statement": "Fabricated claim.",
+                        "citations": ["[SQL: fake:1]"],
+                    }
+                ],
+                "inferences": [],
+                "conflicts_or_gaps": [],
+            }
+        )
+    )
+    res_rejected = AnswerGenerator(rejected_provider).generate("Check CR-208", evidences)
+    assert res_rejected.status == AnswerStatus.INSUFFICIENT_EVIDENCE
+    assert raw_prose not in res_rejected.answer
+    assert "highest-earning creator" not in res_rejected.answer
+
+
+def test_valid_citations_preserved_and_deduplicated_in_answer_and_citations_list() -> None:
+    evidences = _sample_a_evidences()
+    provider = _FakeChatProvider(
+        response=json.dumps(
+            {
+                "status": "answered",
+                "answer": "Raw answer [SQL: creators:CR-208] ignored.",
+                "supported_facts": [
+                    {
+                        "statement": "PAY-8801 net was ₹4,20,000.00 [SQL: payouts:PAY-8801].",
+                        "citations": ["[SQL: payouts:PAY-8801]", "[SQL: payouts:PAY-8801]"],
+                    },
+                    {
+                        "statement": "Approved by EMP-040 (Priya Sharma).",
+                        "citations": ["[SQL: employees:EMP-040]", "[SQL: payouts:PAY-8801]"],
+                    },
+                ],
+                "inferences": [],
+                "conflicts_or_gaps": [
+                    "Conflict between PAID payout ([SQL: payouts:PAY-8801]) and policy ([DOC: Monetization_Policy.pdf#p2])."
+                ],
+            }
+        )
+    )
+
+    res = AnswerGenerator(provider).generate("Check PAY-8801", evidences)
+
+    assert res.status == AnswerStatus.ANSWERED
+    assert "Raw answer" not in res.answer
+    assert res.answer == (
+        "PAY-8801 net was ₹4,20,000.00 [SQL: payouts:PAY-8801]. "
+        "Approved by EMP-040 (Priya Sharma). [SQL: employees:EMP-040] [SQL: payouts:PAY-8801]"
+    )
+    assert res.citations == [
+        "[SQL: payouts:PAY-8801]",
+        "[SQL: employees:EMP-040]",
+        "[DOC: Monetization_Policy.pdf#p2]",
+    ]
+
+
+def test_claim_statement_fabricated_inline_citation_rejects_entire_claim() -> None:
+    evidences = _sample_a_evidences()[:2]
+    provider = _FakeChatProvider(
+        response=json.dumps(
+            {
+                "status": "answered",
+                "answer": "Summary.",
+                "supported_facts": [
+                    {
+                        "statement": "Creator CR-208 has kyc_status=PENDING.",
+                        "citations": ["[SQL: creators:CR-208]"],
+                    },
+                    {
+                        "statement": "PAY-8801 was manually cleared per [DOC: FabricatedMemo.pdf#p1].",
+                        "citations": ["[SQL: payouts:PAY-8801]"],
+                    },
+                ],
+                "inferences": [],
+                "conflicts_or_gaps": [],
+            }
+        )
+    )
+
+    res = AnswerGenerator(provider).generate("Check CR-208", evidences)
+
+    assert res.status == AnswerStatus.PARTIAL
+    assert len(res.supported_facts) == 1
+    assert "FabricatedMemo" not in res.answer
+    assert "manually cleared" not in res.answer
+    assert "[SQL: payouts:PAY-8801]" not in res.answer
+    assert res.citations == ["[SQL: creators:CR-208]"]
+    assert any("Dropped 1 ungrounded claim(s)" in gap for gap in res.conflicts_or_gaps)
+    assert any("Filtered 1 fabricated or unrecognized citation reference(s)" in gap for gap in res.conflicts_or_gaps)
+
+
+def test_claim_statement_valid_inline_citation_synced_into_claim_and_citations() -> None:
+    evidences = _sample_a_evidences()[:2]
+    provider = _FakeChatProvider(
+        response=json.dumps(
+            {
+                "status": "answered",
+                "answer": "Summary.",
+                "supported_facts": [
+                    {
+                        "statement": "CR-208 is PENDING [SQL: creators:CR-208] while PAY-8801 was paid.",
+                        "citations": ["[SQL: payouts:PAY-8801]"],
+                    }
+                ],
+                "inferences": [
+                    {
+                        "statement": "KYC status [SQL: creators:CR-208] likely warranted a hold.",
+                        "citations": [],
+                    }
+                ],
+                "conflicts_or_gaps": [],
+            }
+        )
+    )
+
+    res = AnswerGenerator(provider).generate("Check CR-208 and PAY-8801", evidences)
+
+    assert res.status == AnswerStatus.ANSWERED
+    assert res.supported_facts[0].citations == ["[SQL: payouts:PAY-8801]", "[SQL: creators:CR-208]"]
+    assert res.inferences[0].citations == ["[SQL: creators:CR-208]"]
+    assert res.citations == ["[SQL: payouts:PAY-8801]", "[SQL: creators:CR-208]"]
+    assert res.answer.count("[SQL: creators:CR-208]") == 2  # once per claim where embedded, not duplicated
+    assert res.answer == (
+        "CR-208 is PENDING [SQL: creators:CR-208] while PAY-8801 was paid. [SQL: payouts:PAY-8801] "
+        "Inferences: KYC status [SQL: creators:CR-208] likely warranted a hold."
+    )
+
+
+def test_claim_statement_matching_inline_and_plain_claims_preserved() -> None:
+    evidences = _sample_a_evidences()[:2]
+    provider = _FakeChatProvider(
+        response=json.dumps(
+            {
+                "status": "answered",
+                "answer": "Summary.",
+                "supported_facts": [
+                    {
+                        "statement": "CR-208 KYC is PENDING [SQL: creators:CR-208].",
+                        "citations": ["[SQL: creators:CR-208]"],
+                    },
+                    {
+                        "statement": "Payout PAY-8801 paid net ₹4,20,000.00.",
+                        "citations": ["[SQL: payouts:PAY-8801]"],
+                    },
+                ],
+                "inferences": [],
+                "conflicts_or_gaps": [],
+            }
+        )
+    )
+
+    res = AnswerGenerator(provider).generate("Check CR-208 and PAY-8801", evidences)
+
+    assert res.status == AnswerStatus.ANSWERED
+    assert res.answer == (
+        "CR-208 KYC is PENDING [SQL: creators:CR-208]. "
+        "Payout PAY-8801 paid net ₹4,20,000.00. [SQL: payouts:PAY-8801]"
+    )
+    assert res.citations == ["[SQL: creators:CR-208]", "[SQL: payouts:PAY-8801]"]
+
+
+def test_inference_only_answered_status_downgrades_to_partial_while_preserving_explicit_insufficient() -> None:
+    evidences = _sample_a_evidences()
+
+    answered_inf_only = _FakeChatProvider(
+        response=json.dumps(
+            {
+                "status": "answered",
+                "answer": "Slack discussion explains the release.",
+                "supported_facts": [],
+                "inferences": [
+                    {
+                        "statement": "Urgent release discussion in #finance-ops may explain the exception.",
+                        "citations": ["[SLACK: SL-0190]"],
+                    }
+                ],
+                "conflicts_or_gaps": [],
+            }
+        )
+    )
+    res_downgraded = AnswerGenerator(answered_inf_only).generate("Why was PAY-8801 released?", evidences)
+    assert res_downgraded.status == AnswerStatus.PARTIAL
+    assert res_downgraded.answer == (
+        "Inferences: Urgent release discussion in #finance-ops may explain the exception. [SLACK: SL-0190]"
+    )
+    assert res_downgraded.citations == ["[SLACK: SL-0190]"]
+
+    explicit_insufficient = _FakeChatProvider(
+        response=json.dumps(
+            {
+                "status": "insufficient_evidence",
+                "answer": "Insufficient direct facts.",
+                "supported_facts": [],
+                "inferences": [
+                    {
+                        "statement": "Urgent release discussion in #finance-ops may explain the exception.",
+                        "citations": ["[SLACK: SL-0190]"],
+                    }
+                ],
+                "conflicts_or_gaps": [],
+            }
+        )
+    )
+    res_insufficient = AnswerGenerator(explicit_insufficient).generate("Why was PAY-8801 released?", evidences)
+    assert res_insufficient.status == AnswerStatus.INSUFFICIENT_EVIDENCE
+    assert res_insufficient.answer == (
+        "Inferences: Urgent release discussion in #finance-ops may explain the exception. [SLACK: SL-0190]"
+    )
+    assert res_insufficient.citations == ["[SLACK: SL-0190]"]

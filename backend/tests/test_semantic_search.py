@@ -507,3 +507,77 @@ def test_provider_and_vector_store_errors_are_sanitized(monkeypatch) -> None:
         broken_retriever.search("trigger runtime error")
     assert "RuntimeError" in str(u_exc.value)
     assert "leak-xyz" not in str(u_exc.value)
+
+
+def test_embed_query_and_search_with_vector_validation_and_source_type_restrictions() -> None:
+    cohere_client = _FakeCohereClient(vector=_query_vec(0.6))
+    provider = CohereEmbeddingProvider(client=cohere_client)
+    store = _RecordingVectorStore(
+        matches=[
+            _make_match(
+                "doc:Monetization_Policy.pdf:p2:c0",
+                score=0.91,
+                source_type="document",
+                citation="[DOC: Monetization_Policy.pdf#p2]",
+                content="Payouts require verified KYC.",
+            )
+        ]
+    )
+    retriever = SemanticRetriever(
+        settings=_make_settings(),
+        embedding_provider=provider,
+        vector_store=store,  # type: ignore[arg-type]
+    )
+
+    # embed_query returns validated 1536 floats with 1 Cohere API call.
+    vec = retriever.embed_query("  Why did CR-208 get paid?  ")
+    assert len(vec) == DEFAULT_EMBEDDING_DIMENSIONS
+    assert all(isinstance(v, float) for v in vec)
+    assert len(cohere_client.calls) == 1
+    assert cohere_client.calls[0]["texts"] == ["Why did CR-208 get paid?"]
+
+    # search_with_vector queries Pinecone directly without additional Cohere embed calls.
+    res = retriever.search_with_vector(
+        "Why did CR-208 get paid?",
+        vec,
+        top_k=3,
+        source_types=[SourceType.DOCUMENT],
+        namespace="mwi",
+    )
+    assert len(cohere_client.calls) == 1
+    assert len(store.query_calls) == 1
+    assert store.query_calls[0]["top_k"] == 3
+    assert store.query_calls[0]["metadata_filter"] == {"source_type": {"$eq": "document"}}
+    assert [ev.citation for ev in res.evidences] == ["[DOC: Monetization_Policy.pdf#p2]"]
+
+    # Validates non-semantic source types, blank query, top_k, namespace, and vector dim/finiteness.
+    for bad_source_type in (SourceType.SQL, SourceType.CSV, SourceType.LOG, "sql", "csv", "log"):
+        with pytest.raises(SemanticSearchError, match="not embedded in Pinecone"):
+            retriever.search_with_vector("valid query", vec, source_types=[bad_source_type])
+
+    for bad_query in ("", "   ", None, 123):
+        with pytest.raises(SemanticSearchError, match="query"):
+            retriever.search_with_vector(bad_query, vec)  # type: ignore[arg-type]
+        with pytest.raises(SemanticSearchError, match="query"):
+            retriever.embed_query(bad_query)  # type: ignore[arg-type]
+
+    for bad_top_k in (0, -1, MAX_SEMANTIC_TOP_K + 1, True):
+        with pytest.raises(SemanticSearchError, match="top_k"):
+            retriever.search_with_vector("valid query", vec, top_k=bad_top_k)
+
+    with pytest.raises(SemanticSearchError, match="namespace"):
+        retriever.search_with_vector("valid query", vec, namespace="   ")
+
+    for bad_vec in (
+        "not-a-vector",
+        [0.1] * 10,
+        [0.1] * (DEFAULT_EMBEDDING_DIMENSIONS + 1),
+        [float("nan")] + [0.1] * (DEFAULT_EMBEDDING_DIMENSIONS - 1),
+        [float("inf")] + [0.1] * (DEFAULT_EMBEDDING_DIMENSIONS - 1),
+        [True] + [0.1] * (DEFAULT_EMBEDDING_DIMENSIONS - 1),
+    ):
+        with pytest.raises(SemanticSearchError):
+            retriever.search_with_vector("valid query", bad_vec)  # type: ignore[arg-type]
+
+    # Invalid vectors never reached Pinecone.
+    assert len(store.query_calls) == 1

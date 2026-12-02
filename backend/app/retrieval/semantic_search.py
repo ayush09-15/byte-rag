@@ -123,6 +123,49 @@ class SemanticRetriever:
         self.embedding_provider = provider
         self.vector_store = store
 
+    def embed_query(self, query: str) -> list[float]:
+        """Embed and validate a non-empty retrieval query vector."""
+        normalized_query = _validate_query_text(query)
+
+        try:
+            raw_vector = self.embedding_provider.embed_query(normalized_query)
+        except EmbeddingError as exc:
+            raise SemanticSearchError(f"Semantic query embedding failed: {exc}") from None
+        except Exception as exc:  # noqa: BLE001
+            raise SemanticSearchError(
+                f"Unexpected error during semantic query embedding ({type(exc).__name__})."
+            ) from None
+
+        return _validate_query_vector(raw_vector)
+
+    def search_with_vector(
+        self,
+        query: str,
+        query_vector: Sequence[float],
+        *,
+        top_k: int | None = None,
+        source_types: Sequence[SourceType | str] | None = None,
+        namespace: str | None = None,
+    ) -> SemanticSearchResult:
+        """Query Pinecone using a caller-supplied precomputed query embedding vector."""
+        normalized_query = _validate_query_text(query)
+        effective_top_k = (
+            _validate_top_k(top_k, param_name="top_k")
+            if top_k is not None
+            else self.default_top_k
+        )
+        normalized_source_types = _normalize_source_types(source_types)
+        target_namespace = _resolve_namespace(namespace, default_namespace=self.vector_store.namespace)
+        validated_vector = _validate_query_vector(query_vector)
+
+        return self._query_with_validated_vector(
+            normalized_query=normalized_query,
+            query_vector=validated_vector,
+            top_k=effective_top_k,
+            normalized_source_types=normalized_source_types,
+            target_namespace=target_namespace,
+        )
+
     def search(
         self,
         query: str,
@@ -131,53 +174,39 @@ class SemanticRetriever:
         namespace: str | None = None,
     ) -> SemanticSearchResult:
         """Embed a natural-language query, search Pinecone, and return normalized Evidence hits."""
-        if not isinstance(query, str) or not query.strip():
-            raise SemanticSearchError("query must be a non-empty string.")
-        normalized_query = query.strip()
-
+        normalized_query = _validate_query_text(query)
         effective_top_k = (
             _validate_top_k(top_k, param_name="top_k")
             if top_k is not None
             else self.default_top_k
         )
         normalized_source_types = _normalize_source_types(source_types)
+        target_namespace = _resolve_namespace(namespace, default_namespace=self.vector_store.namespace)
+
+        query_vector = self.embed_query(normalized_query)
+        return self._query_with_validated_vector(
+            normalized_query=normalized_query,
+            query_vector=query_vector,
+            top_k=effective_top_k,
+            normalized_source_types=normalized_source_types,
+            target_namespace=target_namespace,
+        )
+
+    def _query_with_validated_vector(
+        self,
+        *,
+        normalized_query: str,
+        query_vector: list[float],
+        top_k: int,
+        normalized_source_types: tuple[SourceType, ...],
+        target_namespace: str,
+    ) -> SemanticSearchResult:
         metadata_filter = _build_source_type_filter(normalized_source_types)
-
-        if namespace is not None:
-            if not isinstance(namespace, str) or not namespace.strip():
-                raise SemanticSearchError("namespace must be a non-empty string.")
-            target_namespace = namespace.strip()
-        else:
-            target_namespace = self.vector_store.namespace
-
-        try:
-            query_vector = self.embedding_provider.embed_query(normalized_query)
-        except EmbeddingError as exc:
-            raise SemanticSearchError(f"Semantic query embedding failed: {exc}") from None
-        except Exception as exc:  # noqa: BLE001
-            raise SemanticSearchError(
-                f"Unexpected error during semantic query embedding ({type(exc).__name__})."
-            ) from None
-
-        if (
-            isinstance(query_vector, (str, bytes))
-            or not isinstance(query_vector, Sequence)
-            or len(query_vector) != DEFAULT_EMBEDDING_DIMENSIONS
-        ):
-            actual_dim = (
-                len(query_vector)
-                if isinstance(query_vector, Sequence) and not isinstance(query_vector, (str, bytes))
-                else 0
-            )
-            raise SemanticSearchError(
-                f"Query embedding dimension mismatch: got {actual_dim}, "
-                f"expected {DEFAULT_EMBEDDING_DIMENSIONS}."
-            )
 
         try:
             raw_matches = self.vector_store.query(
                 query_vector,
-                top_k=effective_top_k,
+                top_k=top_k,
                 metadata_filter=metadata_filter,
                 namespace=target_namespace,
                 include_values=False,
@@ -205,11 +234,49 @@ class SemanticRetriever:
             query=normalized_query,
             index_name=self.vector_store.index_name,
             namespace=target_namespace,
-            top_k=effective_top_k,
+            top_k=top_k,
             source_types=normalized_source_types,
             hits=tuple(hits),
             evidences=tuple(evidences),
         )
+
+
+def _validate_query_text(query: object) -> str:
+    if not isinstance(query, str) or not query.strip():
+        raise SemanticSearchError("query must be a non-empty string.")
+    return query.strip()
+
+
+def _resolve_namespace(namespace: object, *, default_namespace: str) -> str:
+    if namespace is None:
+        return default_namespace
+    if not isinstance(namespace, str) or not namespace.strip():
+        raise SemanticSearchError("namespace must be a non-empty string.")
+    return namespace.strip()
+
+
+def _validate_query_vector(query_vector: object) -> list[float]:
+    if isinstance(query_vector, (str, bytes)) or not isinstance(query_vector, Sequence):
+        raise SemanticSearchError(
+            f"Query embedding dimension mismatch: got 0, expected {DEFAULT_EMBEDDING_DIMENSIONS}."
+        )
+    if len(query_vector) != DEFAULT_EMBEDDING_DIMENSIONS:
+        raise SemanticSearchError(
+            f"Query embedding dimension mismatch: got {len(query_vector)}, "
+            f"expected {DEFAULT_EMBEDDING_DIMENSIONS}."
+        )
+    validated: list[float] = []
+    for idx, value in enumerate(query_vector):
+        if (
+            isinstance(value, bool)
+            or not isinstance(value, (int, float))
+            or not math.isfinite(value)
+        ):
+            raise SemanticSearchError(
+                f"Query embedding vector contains non-finite value at index {idx}."
+            )
+        validated.append(float(value))
+    return validated
 
 
 def _validate_top_k(value: object, *, param_name: str) -> int:
