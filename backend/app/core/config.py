@@ -21,6 +21,7 @@ class Settings(BaseSettings):
 
     dataset_dir: Path = Field(default=Path("../mwi_dataset"))
     google_api_key: SecretStr | None = None
+    cohere_api_key: SecretStr | None = None
     pinecone_api_key: SecretStr | None = None
     pinecone_index_name: str = "byte-semantic-evidence"
     pinecone_namespace: str = "mwi"

@@ -1,19 +1,28 @@
 from __future__ import annotations
 
 import math
+import random
 import time
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 
 from google.genai import errors
 
-from app.embeddings.gemini import EmbeddingError, GeminiEmbeddingProvider
+from app.embeddings.gemini import (
+    EmbeddingError,
+    GeminiEmbeddingProvider,
+    _extract_retry_after_seconds,
+)
 from app.schemas.chunk import EvidenceChunk
 
-DEFAULT_EMBEDDING_BATCH_SIZE = 50
-DEFAULT_MAX_RETRIES = 3
-DEFAULT_INITIAL_BACKOFF_SECONDS = 1.0
+DEFAULT_EMBEDDING_BATCH_SIZE = 25
+DEFAULT_MAX_RETRIES = 6
+DEFAULT_INITIAL_BACKOFF_SECONDS = 2.0
 DEFAULT_BACKOFF_MULTIPLIER = 2.0
+DEFAULT_MAX_BACKOFF_SECONDS = 60.0
+DEFAULT_MAX_RETRY_AFTER_SECONDS = 300.0
+DEFAULT_INTER_BATCH_DELAY_SECONDS = 2.0
+DEFAULT_JITTER_RATIO = 0.25
 
 
 class EmbeddingPipelineError(Exception):
@@ -68,6 +77,11 @@ def embed_chunks_in_batches(
     max_retries: int = DEFAULT_MAX_RETRIES,
     initial_backoff_seconds: float = DEFAULT_INITIAL_BACKOFF_SECONDS,
     backoff_multiplier: float = DEFAULT_BACKOFF_MULTIPLIER,
+    max_backoff_seconds: float = DEFAULT_MAX_BACKOFF_SECONDS,
+    max_retry_after_seconds: float = DEFAULT_MAX_RETRY_AFTER_SECONDS,
+    inter_batch_delay_seconds: float = DEFAULT_INTER_BATCH_DELAY_SECONDS,
+    jitter_ratio: float = DEFAULT_JITTER_RATIO,
+    jitter_fn: Callable[[float], float] | None = None,
     sleep_fn: Callable[[float], None] = time.sleep,
     on_progress: Callable[[int, int], None] | None = None,
 ) -> EmbeddingPipelineResult:
@@ -78,6 +92,11 @@ def embed_chunks_in_batches(
         max_retries=max_retries,
         initial_backoff_seconds=initial_backoff_seconds,
         backoff_multiplier=backoff_multiplier,
+        max_backoff_seconds=max_backoff_seconds,
+        max_retry_after_seconds=max_retry_after_seconds,
+        inter_batch_delay_seconds=inter_batch_delay_seconds,
+        jitter_ratio=jitter_ratio,
+        jitter_fn=jitter_fn,
         sleep_fn=sleep_fn,
         on_progress=on_progress,
     )
@@ -106,6 +125,10 @@ def embed_chunks_in_batches(
             max_retries=max_retries,
             initial_backoff_seconds=initial_backoff_seconds,
             backoff_multiplier=backoff_multiplier,
+            max_backoff_seconds=max_backoff_seconds,
+            max_retry_after_seconds=max_retry_after_seconds,
+            jitter_ratio=jitter_ratio,
+            jitter_fn=jitter_fn,
             sleep_fn=sleep_fn,
         )
 
@@ -121,6 +144,9 @@ def embed_chunks_in_batches(
 
         if on_progress is not None:
             on_progress(batch_index + 1, total_batches)
+
+        if inter_batch_delay_seconds > 0 and batch_index < total_batches - 1:
+            sleep_fn(inter_batch_delay_seconds)
 
     return EmbeddingPipelineResult(
         embeddings=embeddings,
@@ -144,6 +170,10 @@ def _process_single_batch(
     max_retries: int,
     initial_backoff_seconds: float,
     backoff_multiplier: float,
+    max_backoff_seconds: float,
+    max_retry_after_seconds: float,
+    jitter_ratio: float,
+    jitter_fn: Callable[[float], float] | None,
     sleep_fn: Callable[[float], None],
 ) -> tuple[list[ChunkEmbedding], BatchFailure | None]:
     max_attempts = 1 + max_retries
@@ -159,9 +189,40 @@ def _process_single_batch(
             )
             return paired, None
         except Exception as exc:  # noqa: BLE001
-            error_type, status_code, retryable, safe_message = _classify_batch_exception(exc)
+            error_type, status_code, retryable, retry_after_seconds, safe_message = (
+                _classify_batch_exception(exc)
+            )
+            if (
+                retryable
+                and retry_after_seconds is not None
+                and retry_after_seconds > max_retry_after_seconds
+            ):
+                # Never clamp a server-directed cooldown downward and retry early; defer cleanly.
+                deferred_message = (
+                    f"{safe_message} Server requested retry delay ({_format_delay_seconds(retry_after_seconds)}) "
+                    f"exceeds max_retry_after_seconds={_format_delay_seconds(max_retry_after_seconds)}; "
+                    "batch deferred, rerun ingestion later."
+                )
+                return [], BatchFailure(
+                    batch_index=batch_index,
+                    chunk_ids=tuple(chunk.chunk_id for chunk in batch),
+                    error_type=error_type,
+                    status_code=status_code,
+                    retryable=True,
+                    attempts=attempts_used,
+                    message=deferred_message,
+                )
+
             if retryable and attempt_idx < max_retries:
-                delay = initial_backoff_seconds * (backoff_multiplier ** attempt_idx)
+                delay = _compute_retry_delay(
+                    attempt_idx=attempt_idx,
+                    initial_backoff_seconds=initial_backoff_seconds,
+                    backoff_multiplier=backoff_multiplier,
+                    max_backoff_seconds=max_backoff_seconds,
+                    retry_after_seconds=retry_after_seconds,
+                    jitter_ratio=jitter_ratio,
+                    jitter_fn=jitter_fn,
+                )
                 sleep_fn(delay)
                 continue
 
@@ -222,9 +283,63 @@ def _pair_and_validate_batch(
     return paired
 
 
-def _classify_batch_exception(exc: Exception) -> tuple[str, int | None, bool, str]:
+def _format_delay_seconds(seconds: float) -> str:
+    """Format finite delay seconds cleanly without expanding very large floats."""
+    if seconds >= 1_000_000:
+        return f"{seconds:.3e}s"
+    return f"{seconds:.2f}s"
+
+
+def _compute_retry_delay(
+    *,
+    attempt_idx: int,
+    initial_backoff_seconds: float,
+    backoff_multiplier: float,
+    max_backoff_seconds: float,
+    retry_after_seconds: float | None,
+    jitter_ratio: float,
+    jitter_fn: Callable[[float], float] | None,
+) -> float:
+    """Compute retry sleep seconds, capping local backoff+jitter at max_backoff_seconds."""
+    try:
+        raw_exp_delay = initial_backoff_seconds * (backoff_multiplier ** attempt_idx)
+    except OverflowError:
+        raw_exp_delay = max_backoff_seconds
+
+    exp_delay = (
+        min(raw_exp_delay, max_backoff_seconds)
+        if math.isfinite(raw_exp_delay)
+        else max_backoff_seconds
+    )
+    jitter_headroom = max(0.0, max_backoff_seconds - exp_delay)
+    jitter_bound = min(exp_delay * jitter_ratio, jitter_headroom)
+
+    if jitter_bound <= 0:
+        local_delay = exp_delay
+    elif jitter_fn is not None:
+        raw_jitter = jitter_fn(exp_delay)
+        if (
+            isinstance(raw_jitter, bool)
+            or not isinstance(raw_jitter, (int, float))
+            or not math.isfinite(raw_jitter)
+        ):
+            jitter = 0.0
+        else:
+            jitter = max(0.0, min(float(raw_jitter), jitter_bound))
+        local_delay = min(exp_delay + jitter, max_backoff_seconds)
+    else:
+        jitter = random.uniform(0.0, jitter_bound)
+        local_delay = min(exp_delay + jitter, max_backoff_seconds)
+
+    # Handle server-directed waits separately so valid server hints are never clamped downward.
+    if retry_after_seconds is not None:
+        return max(local_delay, retry_after_seconds)
+    return local_delay
+
+
+def _classify_batch_exception(exc: Exception) -> tuple[str, int | None, bool, float | None, str]:
     if isinstance(exc, _BatchValidationError):
-        return type(exc).__name__, None, False, str(exc)
+        return type(exc).__name__, None, False, None, str(exc)
 
     if isinstance(exc, EmbeddingError):
         status_code = exc.status_code if isinstance(exc.status_code, int) else None
@@ -232,7 +347,16 @@ def _classify_batch_exception(exc: Exception) -> tuple[str, int | None, bool, st
             retryable = exc.retryable
         else:
             retryable = _is_retryable_status_code(status_code)
-        return type(exc).__name__, status_code, retryable, str(exc)
+        raw_retry_after = getattr(exc, "retry_after_seconds", None)
+        retry_after = (
+            float(raw_retry_after)
+            if isinstance(raw_retry_after, (int, float))
+            and not isinstance(raw_retry_after, bool)
+            and math.isfinite(raw_retry_after)
+            and raw_retry_after >= 0
+            else None
+        )
+        return type(exc).__name__, status_code, retryable, retry_after if retryable else None, str(exc)
 
     if isinstance(exc, errors.APIError):
         code = getattr(exc, "code", None)
@@ -248,10 +372,12 @@ def _classify_batch_exception(exc: Exception) -> tuple[str, int | None, bool, st
                 in {"RESOURCE_EXHAUSTED", "UNAVAILABLE", "DEADLINE_EXCEEDED", "INTERNAL"}
             )
         )
+        retry_after = _extract_retry_after_seconds(exc) if retryable else None
         return (
             type(exc).__name__,
             status_code,
             retryable,
+            retry_after,
             f"Gemini API error ({type(exc).__name__}, code={code}).",
         )
 
@@ -260,6 +386,7 @@ def _classify_batch_exception(exc: Exception) -> tuple[str, int | None, bool, st
             type(exc).__name__,
             None,
             True,
+            None,
             f"Transient network error during batch embedding ({type(exc).__name__}).",
         )
 
@@ -267,6 +394,7 @@ def _classify_batch_exception(exc: Exception) -> tuple[str, int | None, bool, st
         type(exc).__name__,
         None,
         False,
+        None,
         f"Batch embedding failed ({type(exc).__name__}).",
     )
 
@@ -282,6 +410,11 @@ def _validate_pipeline_params(
     max_retries: int,
     initial_backoff_seconds: float,
     backoff_multiplier: float,
+    max_backoff_seconds: float,
+    max_retry_after_seconds: float,
+    inter_batch_delay_seconds: float,
+    jitter_ratio: float,
+    jitter_fn: Callable[[float], float] | None,
     sleep_fn: Callable[[float], None],
     on_progress: Callable[[int, int], None] | None,
 ) -> None:
@@ -318,6 +451,48 @@ def _validate_pipeline_params(
             "backoff_multiplier must be a finite number >= 1.0."
         )
 
+    if (
+        isinstance(max_backoff_seconds, bool)
+        or not isinstance(max_backoff_seconds, (int, float))
+        or not math.isfinite(max_backoff_seconds)
+        or max_backoff_seconds <= 0
+    ):
+        raise EmbeddingPipelineError(
+            "max_backoff_seconds must be a finite positive number."
+        )
+
+    if (
+        isinstance(max_retry_after_seconds, bool)
+        or not isinstance(max_retry_after_seconds, (int, float))
+        or not math.isfinite(max_retry_after_seconds)
+        or max_retry_after_seconds <= 0
+    ):
+        raise EmbeddingPipelineError(
+            "max_retry_after_seconds must be a finite positive number."
+        )
+
+    if (
+        isinstance(inter_batch_delay_seconds, bool)
+        or not isinstance(inter_batch_delay_seconds, (int, float))
+        or not math.isfinite(inter_batch_delay_seconds)
+        or inter_batch_delay_seconds < 0
+    ):
+        raise EmbeddingPipelineError(
+            "inter_batch_delay_seconds must be a finite non-negative number."
+        )
+
+    if (
+        isinstance(jitter_ratio, bool)
+        or not isinstance(jitter_ratio, (int, float))
+        or not math.isfinite(jitter_ratio)
+        or not (0.0 <= jitter_ratio <= 1.0)
+    ):
+        raise EmbeddingPipelineError(
+            "jitter_ratio must be a finite number between 0.0 and 1.0."
+        )
+
+    if jitter_fn is not None and not callable(jitter_fn):
+        raise EmbeddingPipelineError("jitter_fn must be callable when provided.")
     if not callable(sleep_fn):
         raise EmbeddingPipelineError("sleep_fn must be callable.")
     if on_progress is not None and not callable(on_progress):

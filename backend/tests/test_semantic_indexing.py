@@ -298,14 +298,19 @@ def test_successful_orchestration_preserves_ids_citations_and_counts(tmp_path: P
     store = PineconeVectorStore(settings=settings, client=fake_pc)  # type: ignore[arg-type]
 
     progress_events: list[tuple[int, int]] = []
+    sleep_calls: list[float] = []
     result = index_semantic_corpus(
         settings=settings,
         embedding_provider=provider,
         vector_store=store,
         embedding_batch_size=2,
         upsert_batch_size=4,
+        inter_batch_delay_seconds=1.5,
+        sleep_fn=sleep_calls.append,
         on_embedding_progress=lambda done, total: progress_events.append((done, total)),
     )
+
+    assert sleep_calls == [1.5, 1.5]
 
     assert result.dry_run is False
     assert fake_pc.has_index_calls == ["byte-semantic-evidence", "byte-semantic-evidence"]
@@ -418,6 +423,7 @@ def test_strict_failure_vs_explicit_partial_failure(tmp_path: Path) -> None:
             vector_store=PineconeVectorStore(settings=settings, client=strict_pc),  # type: ignore[arg-type]
             embedding_batch_size=2,
             upsert_batch_size=10,
+            inter_batch_delay_seconds=0.0,
             skip_failed=False,
         )
 
@@ -435,6 +441,7 @@ def test_strict_failure_vs_explicit_partial_failure(tmp_path: Path) -> None:
         vector_store=PineconeVectorStore(settings=settings, client=partial_pc),  # type: ignore[arg-type]
         embedding_batch_size=2,
         upsert_batch_size=10,
+        inter_batch_delay_seconds=0.0,
         skip_failed=True,
     )
 
@@ -523,5 +530,167 @@ def test_cli_strict_failure_prints_truncated_failed_ids_without_secrets(
     assert "doc:Policy.pdf:p1:c19" in captured.err
     assert "doc:Policy.pdf:p1:c20" not in captured.err
     assert "5 more omitted" in captured.err
+    assert "Failed batch details:" in captured.err
+    assert (
+        "Batch 1: chunks=25, error_type=EmbeddingError, status=403, "
+        "retryable=False, attempts=1, message=Gemini embedding request failed (ClientError, code=403)."
+    ) in captured.err
     assert "live-google-secret-value" not in captured.err
     assert "live-pinecone-secret-value" not in captured.err
+
+
+def test_cli_batch_failure_preview_limit_20_and_partial_report_display(
+    tmp_path: Path,
+    capsys,
+    monkeypatch,
+) -> None:
+    from app.embeddings.pipeline import BatchFailure, EmbeddingPipelineResult
+    from app.vectorstore.pinecone_store import PineconeUpsertResult
+
+    batch_failures = [
+        BatchFailure(
+            batch_index=i,
+            chunk_ids=(f"doc:Policy.pdf:p1:c{i}", f"doc:Policy.pdf:p1:c{i}_b"),
+            error_type="EmbeddingError" if i < 20 else "TimeoutError",
+            status_code=429 if i % 2 == 0 else None,
+            retryable=True,
+            attempts=4,
+            message="Gemini embedding request failed (ClientError, code=429)."
+            if i % 2 == 0
+            else "Transient network error during batch embedding (TimeoutError).",
+        )
+        for i in range(23)
+    ]
+    failed_ids = [cid for bf in batch_failures for cid in bf.chunk_ids]
+    partial_emb = EmbeddingPipelineResult(
+        embeddings=[],
+        embeddings_by_chunk_id={},
+        failed_chunk_ids=failed_ids,
+        batch_failures=batch_failures,
+        total_chunks=50,
+        total_batches=25,
+        completed_batches=25,
+        successful_batches=2,
+        failed_batches=23,
+    )
+    partial_res = SemanticIndexResult(
+        dataset_dir=tmp_path,
+        index_name="byte-semantic-evidence",
+        namespace="mwi",
+        dry_run=False,
+        evidence_count=10,
+        evidence_counts_by_source={"document": 10},
+        chunk_count=50,
+        chunk_counts_by_source={"document": 50},
+        embedding_result=partial_emb,
+        upsert_result=PineconeUpsertResult(
+            index_name="byte-semantic-evidence",
+            namespace="mwi",
+            total_chunks=4,
+            upserted_count=4,
+            batch_count=1,
+            upserted_chunk_ids=("ok-1", "ok-2", "ok-3", "ok-4"),
+            skipped_chunk_ids=tuple(failed_ids),
+        ),
+    )
+
+    monkeypatch.setattr(ingest_semantic_corpus, "index_semantic_corpus", lambda **kwargs: partial_res)
+    exit_code = ingest_semantic_corpus.main(["--allow-partial"])
+    captured = capsys.readouterr()
+
+    assert exit_code == 0
+    assert captured.err == ""
+    assert "Failed batch details:" in captured.out
+    assert "Batch 1: chunks=2, error_type=EmbeddingError, status=429, retryable=True, attempts=4" in captured.out
+    assert "Batch 2: chunks=2, error_type=EmbeddingError, retryable=True, attempts=4" in captured.out
+    assert "Batch 20:" in captured.out
+    assert "Batch 21:" not in captured.out
+    assert "3 more failed batch(es) omitted" in captured.out
+
+
+def test_cli_forwards_inter_batch_delay_and_rate_limit_defaults(monkeypatch) -> None:
+    captured_kwargs: dict[str, Any] = {}
+
+    def _capture_call(**kwargs):
+        captured_kwargs.update(kwargs)
+        return SemanticIndexResult(
+            dataset_dir=Path("."),
+            index_name="byte-semantic-evidence",
+            namespace="mwi",
+            dry_run=True,
+            evidence_count=1,
+            evidence_counts_by_source={"document": 1},
+            chunk_count=1,
+            chunk_counts_by_source={"document": 1},
+        )
+
+    monkeypatch.setattr(ingest_semantic_corpus, "index_semantic_corpus", _capture_call)
+
+    exit_code = ingest_semantic_corpus.main(
+        [
+            "--dry-run",
+            "--inter-batch-delay",
+            "3.5",
+            "--max-backoff",
+            "45.0",
+            "--max-retry-after",
+            "180.0",
+        ]
+    )
+    assert exit_code == 0
+    assert captured_kwargs["embedding_batch_size"] == 25
+    assert captured_kwargs["max_retries"] == 6
+    assert captured_kwargs["inter_batch_delay_seconds"] == 3.5
+    assert captured_kwargs["max_backoff_seconds"] == 45.0
+    assert captured_kwargs["max_retry_after_seconds"] == 180.0
+
+
+def test_strict_mode_blocks_pinecone_upsert_when_server_retry_delay_exceeds_max(
+    tmp_path: Path,
+) -> None:
+    dataset_root = _create_synthetic_dataset(tmp_path / "mwi_deferred_strict")
+    settings = _make_settings(dataset_dir=dataset_root)
+
+    class _RateLimitModels:
+        def __init__(self) -> None:
+            self.calls = 0
+
+        def embed_content(self, *, model: str, contents, config) -> SimpleNamespace:
+            self.calls += 1
+            if self.calls == 1:
+                raise genai_errors.ClientError(
+                    429,
+                    {"error": {"message": "quota raw-google-secret"}},
+                    response=SimpleNamespace(headers={"Retry-After": "86400"}),
+                )
+            vectors = [_deterministic_vector(t) for t in contents]
+            return SimpleNamespace(
+                embeddings=[SimpleNamespace(values=v) for v in vectors]
+            )
+
+    fake_genai = SimpleNamespace(models=_RateLimitModels())
+    fake_pc = _FakePineconeClient()
+    sleeps: list[float] = []
+
+    with pytest.raises(SemanticIndexingError, match="strict mode") as exc_info:
+        index_semantic_corpus(
+            settings=settings,
+            embedding_provider=GeminiEmbeddingProvider(settings=settings, client=fake_genai),  # type: ignore[arg-type]
+            vector_store=PineconeVectorStore(settings=settings, client=fake_pc),  # type: ignore[arg-type]
+            embedding_batch_size=3,
+            max_retries=6,
+            max_retry_after_seconds=300.0,
+            inter_batch_delay_seconds=0.0,
+            sleep_fn=sleeps.append,
+            skip_failed=False,
+        )
+
+    assert sleeps == []
+    assert fake_pc.index_obj.upsert_calls == []
+    assert exc_info.value.embedding_result is not None
+    failure = exc_info.value.embedding_result.batch_failures[0]
+    assert failure.status_code == 429
+    assert failure.retryable is True
+    assert failure.attempts == 1
+    assert "raw-google-secret" not in failure.message
+    assert "deferred" in failure.message.lower()

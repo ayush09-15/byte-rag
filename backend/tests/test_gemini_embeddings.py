@@ -191,3 +191,169 @@ def test_sdk_error_wrapped_without_exposing_raw_credentials() -> None:
     assert "APIError" in message
     assert "403" in message
     assert "raw-secret-token" not in message
+    assert exc_info.value.retry_after_seconds is None
+
+
+def test_extracts_numeric_http_retry_after_without_exposing_headers() -> None:
+    resp = SimpleNamespace(headers={"Retry-After": "12.5", "Authorization": "Bearer secret-hdr"})
+    api_err = errors.ClientError(
+        429,
+        {"error": {"message": "rate limited raw-payload-secret"}},
+        response=resp,
+    )
+    provider = GeminiEmbeddingProvider(client=_FakeClient(exc=api_err))
+
+    with pytest.raises(EmbeddingError) as exc_info:
+        provider.embed_query("test query")
+
+    err = exc_info.value
+    assert err.status_code == 429
+    assert err.retryable is True
+    assert err.retry_after_seconds == 12.5
+    assert "secret-hdr" not in str(err)
+    assert "raw-payload-secret" not in str(err)
+
+
+def test_extracts_google_retry_info_delay_from_error_details() -> None:
+    api_err = errors.ClientError(
+        429,
+        {
+            "error": {
+                "code": 429,
+                "status": "RESOURCE_EXHAUSTED",
+                "message": "Quota exceeded sensitive-detail",
+                "details": [
+                    {"@type": "type.googleapis.com/google.rpc.Help", "links": []},
+                    {"@type": "type.googleapis.com/google.rpc.RetryInfo", "retryDelay": "35s"},
+                ],
+            }
+        },
+    )
+    provider = GeminiEmbeddingProvider(client=_FakeClient(exc=api_err))
+
+    with pytest.raises(EmbeddingError) as exc_info:
+        provider.embed_query("test query")
+
+    err = exc_info.value
+    assert err.status_code == 429
+    assert err.retryable is True
+    assert err.retry_after_seconds == 35.0
+    assert "sensitive-detail" not in str(err)
+
+    ms_err = errors.ClientError(
+        429,
+        {
+            "error": {
+                "details": [
+                    {"@type": "type.googleapis.com/google.rpc.RetryInfo", "retryDelay": "1500ms"},
+                ]
+            }
+        },
+    )
+    with pytest.raises(EmbeddingError) as ms_exc:
+        GeminiEmbeddingProvider(client=_FakeClient(exc=ms_err)).embed_query("q")
+    assert ms_exc.value.retry_after_seconds == 1.5
+
+
+@pytest.mark.parametrize(
+    ("header_val", "details_payload"),
+    [
+        ("not-a-number", {}),
+        ("-10", {}),
+        ("nan", {}),
+        ("inf", {}),
+        (None, {"error": {"details": "malformed-not-list"}}),
+        (None, {"error": {"details": [{"@type": "type.googleapis.com/google.rpc.RetryInfo", "retryDelay": "-4s"}]}}),
+        (None, {"error": {"details": [{"@type": "type.googleapis.com/google.rpc.RetryInfo", "retryDelay": "abc"}]}}),
+    ],
+)
+def test_malformed_retry_hints_safely_ignored(
+    header_val: str | None,
+    details_payload: dict[str, object],
+) -> None:
+    resp = SimpleNamespace(headers={"Retry-After": header_val}) if header_val is not None else None
+    api_err = errors.ClientError(429, details_payload, response=resp)
+    provider = GeminiEmbeddingProvider(client=_FakeClient(exc=api_err))
+
+    with pytest.raises(EmbeddingError) as exc_info:
+        provider.embed_query("test query")
+
+    assert exc_info.value.status_code == 429
+    assert exc_info.value.retryable is True
+    assert exc_info.value.retry_after_seconds is None
+
+
+def test_permanent_error_ignores_retry_after_header() -> None:
+    resp = SimpleNamespace(headers={"Retry-After": "60"})
+    api_err = errors.ClientError(403, {"error": {"message": "forbidden"}}, response=resp)
+    provider = GeminiEmbeddingProvider(client=_FakeClient(exc=api_err))
+
+    with pytest.raises(EmbeddingError) as exc_info:
+        provider.embed_query("test query")
+
+    assert exc_info.value.status_code == 403
+    assert exc_info.value.retryable is False
+    assert exc_info.value.retry_after_seconds is None
+
+
+def test_extracts_large_finite_and_far_future_retry_hints_and_rejects_overflow() -> None:
+    # Extremely large finite numeric Retry-After is preserved without crashing or leaking headers.
+    large_resp = SimpleNamespace(headers={"Retry-After": "999999999", "Authorization": "secret"})
+    large_err = errors.ClientError(429, {"error": {"message": "quota"}}, response=large_resp)
+    with pytest.raises(EmbeddingError) as large_exc:
+        GeminiEmbeddingProvider(client=_FakeClient(exc=large_err)).embed_query("q")
+    assert large_exc.value.retryable is True
+    assert large_exc.value.retry_after_seconds == 999999999.0
+    assert "secret" not in str(large_exc.value)
+
+    # Numeric string overflowing IEEE float resolves to inf and is safely rejected.
+    overflow_resp = SimpleNamespace(headers={"Retry-After": "1e400"})
+    overflow_err = errors.ClientError(429, {"error": {}}, response=overflow_resp)
+    with pytest.raises(EmbeddingError) as overflow_exc:
+        GeminiEmbeddingProvider(client=_FakeClient(exc=overflow_err)).embed_query("q")
+    assert overflow_exc.value.retryable is True
+    assert overflow_exc.value.retry_after_seconds is None
+
+    # Far-future HTTP-date yields a finite large positive wait; past HTTP-date clamps to 0.0.
+    future_resp = SimpleNamespace(headers={"Retry-After": "Wed, 31 Dec 2099 23:59:59 GMT"})
+    future_err = errors.ClientError(429, {"error": {}}, response=future_resp)
+    with pytest.raises(EmbeddingError) as future_exc:
+        GeminiEmbeddingProvider(client=_FakeClient(exc=future_err)).embed_query("q")
+    assert future_exc.value.retryable is True
+    assert future_exc.value.retry_after_seconds is not None
+    assert future_exc.value.retry_after_seconds > 1_000_000_000.0
+
+    past_resp = SimpleNamespace(headers={"Retry-After": "Wed, 01 Jan 2020 00:00:00 GMT"})
+    past_err = errors.ClientError(429, {"error": {}}, response=past_resp)
+    with pytest.raises(EmbeddingError) as past_exc:
+        GeminiEmbeddingProvider(client=_FakeClient(exc=past_err)).embed_query("q")
+    assert past_exc.value.retry_after_seconds == 0.0
+
+    # Extremely large finite RetryInfo duration preserved; overflowing RetryInfo safely rejected.
+    huge_rpc_err = errors.ClientError(
+        429,
+        {
+            "error": {
+                "details": [
+                    {"@type": "type.googleapis.com/google.rpc.RetryInfo", "retryDelay": "999999999s"}
+                ]
+            }
+        },
+    )
+    with pytest.raises(EmbeddingError) as huge_rpc_exc:
+        GeminiEmbeddingProvider(client=_FakeClient(exc=huge_rpc_err)).embed_query("q")
+    assert huge_rpc_exc.value.retry_after_seconds == 999999999.0
+
+    overflow_rpc_err = errors.ClientError(
+        429,
+        {
+            "error": {
+                "details": [
+                    {"@type": "type.googleapis.com/google.rpc.RetryInfo", "retryDelay": ("9" * 400) + "s"}
+                ]
+            }
+        },
+    )
+    with pytest.raises(EmbeddingError) as overflow_rpc_exc:
+        GeminiEmbeddingProvider(client=_FakeClient(exc=overflow_rpc_err)).embed_query("q")
+    assert overflow_rpc_exc.value.retry_after_seconds is None

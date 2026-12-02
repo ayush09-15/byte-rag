@@ -1,33 +1,29 @@
 from __future__ import annotations
 
 import math
-from collections.abc import Iterable, Sequence
+import re
+from collections.abc import Iterable, Mapping, Sequence
 
 from google import genai
 from google.genai import errors, types
 
 from app.core.config import Settings, get_settings
+from app.embeddings.base import (
+    DEFAULT_EMBEDDING_DIMENSIONS,
+    EmbeddingError,
+    is_retryable_http_status,
+    parse_http_retry_after_headers,
+    validate_embedding_vectors,
+    validate_non_blank_text,
+    validate_provider_config,
+)
 from app.schemas.chunk import EvidenceChunk
 
 DEFAULT_EMBEDDING_MODEL = "gemini-embedding-001"
-DEFAULT_EMBEDDING_DIMENSIONS = 1536
 TASK_TYPE_DOCUMENT = "RETRIEVAL_DOCUMENT"
 TASK_TYPE_QUERY = "RETRIEVAL_QUERY"
 
-
-class EmbeddingError(Exception):
-    """Raised when embedding configuration, inputs, or responses fail validation."""
-
-    def __init__(
-        self,
-        message: str,
-        *,
-        status_code: int | None = None,
-        retryable: bool | None = None,
-    ) -> None:
-        super().__init__(message)
-        self.status_code = status_code
-        self.retryable = retryable
+_RETRY_DELAY_DURATION_RE = re.compile(r"^\s*([+-]?\d+(?:\.\d+)?)\s*(s|ms)?\s*$")
 
 
 class GeminiEmbeddingProvider:
@@ -41,13 +37,7 @@ class GeminiEmbeddingProvider:
         dimensions: int = DEFAULT_EMBEDDING_DIMENSIONS,
         client: genai.Client | None = None,
     ) -> None:
-        if not isinstance(model, str) or not model.strip():
-            raise EmbeddingError("Embedding model name must not be empty.")
-        if isinstance(dimensions, bool) or not isinstance(dimensions, int) or dimensions <= 0:
-            raise EmbeddingError("Embedding dimensions must be a positive integer.")
-
-        self.model = model.strip()
-        self.dimensions = dimensions
+        self.model, self.dimensions = validate_provider_config(model, dimensions)
 
         if client is not None:
             self._client = client
@@ -65,7 +55,7 @@ class GeminiEmbeddingProvider:
 
     def embed_document(self, text: str) -> list[float]:
         """Generate an embedding vector for a single document text."""
-        _validate_non_blank_text(text)
+        validate_non_blank_text(text)
         return self._embed_batch([text], task_type=TASK_TYPE_DOCUMENT)[0]
 
     def embed_documents(self, texts: Iterable[str]) -> list[list[float]]:
@@ -74,10 +64,12 @@ class GeminiEmbeddingProvider:
         if not text_list:
             raise EmbeddingError("Document texts must not be empty.")
         for idx, text in enumerate(text_list):
-            _validate_non_blank_text(text, index=idx)
+            validate_non_blank_text(text, index=idx)
         return self._embed_batch(text_list, task_type=TASK_TYPE_DOCUMENT)
 
-    def embed_chunks(self, chunks: Sequence[EvidenceChunk] | Iterable[EvidenceChunk]) -> list[list[float]]:
+    def embed_chunks(
+        self, chunks: Sequence[EvidenceChunk] | Iterable[EvidenceChunk]
+    ) -> list[list[float]]:
         """Generate document embedding vectors for semantic EvidenceChunk records."""
         chunk_list = list(chunks)
         if not chunk_list:
@@ -86,7 +78,7 @@ class GeminiEmbeddingProvider:
 
     def embed_query(self, query: str) -> list[float]:
         """Generate an embedding vector for a single retrieval query."""
-        _validate_non_blank_text(query)
+        validate_non_blank_text(query)
         return self._embed_batch([query], task_type=TASK_TYPE_QUERY)[0]
 
     def _embed_batch(self, texts: list[str], *, task_type: str) -> list[list[float]]:
@@ -101,10 +93,13 @@ class GeminiEmbeddingProvider:
             )
         except errors.APIError as exc:
             status_code = _extract_api_status_code(exc)
+            is_retryable = _is_retryable_api_error(exc, status_code)
+            retry_after_seconds = _extract_retry_after_seconds(exc) if is_retryable else None
             raise EmbeddingError(
                 f"Gemini embedding request failed ({type(exc).__name__}, code={exc.code}).",
                 status_code=status_code,
-                retryable=_is_retryable_api_error(exc, status_code),
+                retryable=is_retryable,
+                retry_after_seconds=retry_after_seconds,
             ) from None
         except (TimeoutError, ConnectionError) as exc:
             raise EmbeddingError(
@@ -118,31 +113,12 @@ class GeminiEmbeddingProvider:
             ) from None
 
         embeddings = getattr(response, "embeddings", None)
-        if not embeddings or len(embeddings) != len(texts):
-            actual_count = 0 if not embeddings else len(embeddings)
-            raise EmbeddingError(
-                f"Expected {len(texts)} embedding(s), got {actual_count}."
-            )
-
-        vectors: list[list[float]] = []
-        for idx, item in enumerate(embeddings):
-            values = getattr(item, "values", None)
-            if values is None or len(values) != self.dimensions:
-                actual_dim = 0 if values is None else len(values)
-                raise EmbeddingError(
-                    f"Embedding at index {idx} has dimension {actual_dim}; expected {self.dimensions}."
-                )
-
-            vector: list[float] = []
-            for value in values:
-                if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value):
-                    raise EmbeddingError(
-                        f"Embedding at index {idx} contains non-finite or non-numeric values."
-                    )
-                vector.append(float(value))
-            vectors.append(vector)
-
-        return vectors
+        raw_vectors = [getattr(item, "values", None) for item in embeddings] if embeddings else None
+        return validate_embedding_vectors(
+            raw_vectors,
+            expected_count=len(texts),
+            expected_dimensions=self.dimensions,
+        )
 
 
 def _extract_api_status_code(exc: errors.APIError) -> int | None:
@@ -153,9 +129,7 @@ def _extract_api_status_code(exc: errors.APIError) -> int | None:
 
 
 def _is_retryable_api_error(exc: errors.APIError, status_code: int | None) -> bool:
-    if status_code == 429:
-        return True
-    if status_code is not None and 500 <= status_code < 600:
+    if is_retryable_http_status(status_code):
         return True
     if isinstance(exc, errors.ServerError):
         return True
@@ -169,10 +143,69 @@ def _is_retryable_api_error(exc: errors.APIError, status_code: int | None) -> bo
     return False
 
 
-def _validate_non_blank_text(text: str, *, index: int | None = None) -> None:
-    if not isinstance(text, str) or not text.strip():
-        if index is None:
-            raise EmbeddingError("Input text must not be empty or whitespace-only.")
-        raise EmbeddingError(
-            f"Input text at index {index} must not be empty or whitespace-only."
-        )
+def _extract_retry_after_seconds(exc: errors.APIError) -> float | None:
+    """Safely extract non-negative retry delay seconds from HTTP Retry-After or Google RetryInfo."""
+    candidates: list[float] = []
+
+    http_delay = _parse_http_retry_after(getattr(exc, "response", None))
+    if http_delay is not None:
+        candidates.append(http_delay)
+
+    rpc_delay = _parse_retry_info_delay(getattr(exc, "details", None))
+    if rpc_delay is not None:
+        candidates.append(rpc_delay)
+
+    return max(candidates) if candidates else None
+
+
+def _parse_http_retry_after(response: object) -> float | None:
+    return parse_http_retry_after_headers(getattr(response, "headers", None))
+
+
+def _parse_retry_info_delay(details: object) -> float | None:
+    if not isinstance(details, Mapping):
+        return None
+
+    nested_error = details.get("error")
+    detail_entries: object = None
+    if isinstance(nested_error, Mapping):
+        detail_entries = nested_error.get("details")
+    if detail_entries is None:
+        detail_entries = details.get("details")
+    if not isinstance(detail_entries, Sequence) or isinstance(detail_entries, (str, bytes)):
+        return None
+
+    parsed_delays: list[float] = []
+    for entry in detail_entries:
+        if not isinstance(entry, Mapping):
+            continue
+        type_url = entry.get("@type")
+        if not isinstance(type_url, str) or not type_url.endswith("RetryInfo"):
+            continue
+        seconds = _parse_duration_seconds(entry.get("retryDelay"))
+        if seconds is not None:
+            parsed_delays.append(seconds)
+
+    return max(parsed_delays) if parsed_delays else None
+
+
+def _parse_duration_seconds(raw_delay: object) -> float | None:
+    if isinstance(raw_delay, bool):
+        return None
+    if isinstance(raw_delay, (int, float)):
+        return float(raw_delay) if math.isfinite(raw_delay) and raw_delay >= 0 else None
+    if not isinstance(raw_delay, str):
+        return None
+
+    match = _RETRY_DELAY_DURATION_RE.match(raw_delay)
+    if match is None:
+        return None
+
+    amount = float(match.group(1))
+    unit = match.group(2) or "s"
+    if not math.isfinite(amount) or amount < 0:
+        return None
+    return amount / 1000.0 if unit == "ms" else amount
+
+
+_validate_non_blank_text = validate_non_blank_text

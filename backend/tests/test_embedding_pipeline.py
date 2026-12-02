@@ -10,7 +10,13 @@ from app.embeddings.gemini import (
     GeminiEmbeddingProvider,
 )
 from app.embeddings.pipeline import (
+    DEFAULT_BACKOFF_MULTIPLIER,
     DEFAULT_EMBEDDING_BATCH_SIZE,
+    DEFAULT_INITIAL_BACKOFF_SECONDS,
+    DEFAULT_INTER_BATCH_DELAY_SECONDS,
+    DEFAULT_MAX_BACKOFF_SECONDS,
+    DEFAULT_MAX_RETRY_AFTER_SECONDS,
+    DEFAULT_MAX_RETRIES,
     EmbeddingPipelineError,
     EmbeddingPipelineResult,
     embed_chunks_in_batches,
@@ -101,7 +107,13 @@ class _RawBatchProvider:
 
 
 def test_default_batch_size_and_multi_batch_id_vector_mapping() -> None:
-    assert DEFAULT_EMBEDDING_BATCH_SIZE == 50
+    assert DEFAULT_EMBEDDING_BATCH_SIZE == 25
+    assert DEFAULT_MAX_RETRIES == 6
+    assert DEFAULT_INITIAL_BACKOFF_SECONDS == 2.0
+    assert DEFAULT_BACKOFF_MULTIPLIER == 2.0
+    assert DEFAULT_MAX_BACKOFF_SECONDS == 60.0
+    assert DEFAULT_MAX_RETRY_AFTER_SECONDS == 300.0
+    assert DEFAULT_INTER_BATCH_DELAY_SECONDS == 2.0
 
     chunks = [_make_chunk(i) for i in range(5)]
     fake_client = _ScriptedClient([None, None, None])
@@ -113,6 +125,7 @@ def test_default_batch_size_and_multi_batch_id_vector_mapping() -> None:
         chunks,
         provider,
         batch_size=2,
+        inter_batch_delay_seconds=0.0,
         sleep_fn=sleep_calls.append,
         on_progress=lambda completed, total: progress_events.append((completed, total)),
     )
@@ -161,6 +174,8 @@ def test_retries_transient_api_failures_with_exponential_backoff(transient_exc: 
         max_retries=3,
         initial_backoff_seconds=0.5,
         backoff_multiplier=2.0,
+        jitter_ratio=0.0,
+        inter_batch_delay_seconds=0.0,
         sleep_fn=sleep_calls.append,
     )
 
@@ -235,6 +250,8 @@ def test_continues_subsequent_batches_after_retry_exhaustion_and_permanent_failu
         max_retries=2,
         initial_backoff_seconds=1.0,
         backoff_multiplier=3.0,
+        jitter_ratio=0.0,
+        inter_batch_delay_seconds=0.0,
         sleep_fn=sleep_calls.append,
         on_progress=lambda done, total: progress_events.append((done, total)),
     )
@@ -264,6 +281,7 @@ def test_continues_subsequent_batches_after_retry_exhaustion_and_permanent_failu
         GeminiEmbeddingProvider(client=fake_client_perm),
         batch_size=2,
         max_retries=2,
+        inter_batch_delay_seconds=0.0,
         sleep_fn=lambda _: pytest.fail("Permanent errors must not sleep"),
     )
 
@@ -294,6 +312,7 @@ def test_mismatched_vector_count_dimension_and_non_finite_recorded_without_retry
         raw_provider,  # type: ignore[arg-type]
         batch_size=2,
         max_retries=3,
+        inter_batch_delay_seconds=0.0,
         sleep_fn=sleep_calls.append,
     )
 
@@ -314,6 +333,7 @@ def test_mismatched_vector_count_dimension_and_non_finite_recorded_without_retry
         GeminiEmbeddingProvider(client=fake_client),
         batch_size=2,
         max_retries=3,
+        inter_batch_delay_seconds=0.0,
         sleep_fn=lambda _: pytest.fail("Validation error must not retry"),
     )
 
@@ -362,5 +382,280 @@ def test_empty_input_and_duplicate_chunk_ids_make_no_api_calls() -> None:
     ]
     with pytest.raises(EmbeddingPipelineError, match="Duplicate chunk_id 'doc:Policy.pdf:p1:c0'"):
         embed_chunks_in_batches(duplicate_chunks, provider)
+
+    assert fake_client.models.calls == []
+
+
+def test_exponential_backoff_cap_and_bounded_jitter() -> None:
+    chunks = [_make_chunk(0), _make_chunk(1)]
+    transient = errors.ServerError(503, {"error": {"message": "unavailable"}})
+
+    # Exponential growth capped at max_backoff_seconds with deterministic injected jitter.
+    fake_client = _ScriptedClient([transient, transient, transient, transient, None])
+    sleeps: list[float] = []
+    result = embed_chunks_in_batches(
+        chunks,
+        GeminiEmbeddingProvider(client=fake_client),
+        batch_size=2,
+        max_retries=4,
+        initial_backoff_seconds=2.0,
+        backoff_multiplier=2.0,
+        max_backoff_seconds=5.0,
+        jitter_ratio=0.25,
+        jitter_fn=lambda base: base * 0.1,
+        inter_batch_delay_seconds=0.0,
+        sleep_fn=sleeps.append,
+    )
+
+    assert result.successful_batches == 1
+    assert sleeps == [2.2, 4.4, 5.0, 5.0]
+    assert all(delay <= 5.0 for delay in sleeps)
+
+    # Even when jitter_fn requests maximum jitter, total local delay never exceeds max_backoff_seconds.
+    max_jitter_client = _ScriptedClient([transient, transient, transient, None])
+    max_jitter_sleeps: list[float] = []
+    max_jitter_result = embed_chunks_in_batches(
+        chunks,
+        GeminiEmbeddingProvider(client=max_jitter_client),
+        batch_size=2,
+        max_retries=4,
+        initial_backoff_seconds=2.0,
+        backoff_multiplier=2.0,
+        max_backoff_seconds=5.0,
+        jitter_ratio=0.25,
+        jitter_fn=lambda base: base * 10.0,
+        inter_batch_delay_seconds=0.0,
+        sleep_fn=max_jitter_sleeps.append,
+    )
+    assert max_jitter_result.successful_batches == 1
+    assert max_jitter_sleeps == [2.5, 5.0, 5.0]
+    assert all(delay <= 5.0 for delay in max_jitter_sleeps)
+
+    # Default random jitter remains bounded within [base, min(base * (1 + jitter_ratio), max_backoff_seconds)].
+    rand_client = _ScriptedClient([transient, transient, transient, None])
+    rand_sleeps: list[float] = []
+    embed_chunks_in_batches(
+        chunks,
+        GeminiEmbeddingProvider(client=rand_client),
+        batch_size=2,
+        max_retries=4,
+        initial_backoff_seconds=2.0,
+        backoff_multiplier=2.0,
+        max_backoff_seconds=5.0,
+        jitter_ratio=0.25,
+        inter_batch_delay_seconds=0.0,
+        sleep_fn=rand_sleeps.append,
+    )
+    assert 2.0 <= rand_sleeps[0] <= 2.5
+    assert 4.0 <= rand_sleeps[1] <= 5.0
+    assert rand_sleeps[2] == 5.0
+
+
+def test_server_retry_delay_takes_precedence_over_shorter_backoff() -> None:
+    chunks = [_make_chunk(0), _make_chunk(1)]
+
+    # Attempt 0: server Retry-After=12s > exp_delay=2s -> sleeps 12s.
+    # Attempt 1: server RetryInfo=1s < exp_delay=4s -> sleeps 4s.
+    err_retry_after = errors.ClientError(
+        429,
+        {"error": {"message": "quota"}},
+        response=SimpleNamespace(headers={"Retry-After": "12"}),
+    )
+    err_retry_info = errors.ClientError(
+        429,
+        {
+            "error": {
+                "details": [
+                    {"@type": "type.googleapis.com/google.rpc.RetryInfo", "retryDelay": "1s"}
+                ]
+            }
+        },
+    )
+
+    fake_client = _ScriptedClient([err_retry_after, err_retry_info, None])
+    sleeps: list[float] = []
+    result = embed_chunks_in_batches(
+        chunks,
+        GeminiEmbeddingProvider(client=fake_client),
+        batch_size=2,
+        max_retries=3,
+        initial_backoff_seconds=2.0,
+        backoff_multiplier=2.0,
+        max_backoff_seconds=60.0,
+        jitter_ratio=0.0,
+        inter_batch_delay_seconds=0.0,
+        sleep_fn=sleeps.append,
+    )
+
+    assert result.successful_batches == 1
+    assert sleeps == [12.0, 4.0]
+
+    # Permanent 403 error never retries even if a Retry-After header is present.
+    perm_with_header = errors.ClientError(
+        403,
+        {"error": {"message": "forbidden"}},
+        response=SimpleNamespace(headers={"Retry-After": "30"}),
+    )
+    perm_client = _ScriptedClient([perm_with_header])
+    perm_sleeps: list[float] = []
+    perm_result = embed_chunks_in_batches(
+        chunks,
+        GeminiEmbeddingProvider(client=perm_client),
+        batch_size=2,
+        max_retries=6,
+        inter_batch_delay_seconds=0.0,
+        sleep_fn=perm_sleeps.append,
+    )
+    assert perm_sleeps == []
+    assert perm_result.batch_failures[0].attempts == 1
+    assert perm_result.batch_failures[0].retryable is False
+
+    # Server-directed wait larger than max_backoff_seconds (5s) yet <= max_retry_after_seconds (300s)
+    # is respected separately and never clamped down to max_backoff_seconds.
+    err_above_local_cap = errors.ClientError(
+        429,
+        {"error": {"message": "quota"}},
+        response=SimpleNamespace(headers={"Retry-After": "120"}),
+    )
+    sep_client = _ScriptedClient([err_above_local_cap, None])
+    sep_sleeps: list[float] = []
+    sep_res = embed_chunks_in_batches(
+        chunks,
+        GeminiEmbeddingProvider(client=sep_client),
+        batch_size=2,
+        max_retries=2,
+        initial_backoff_seconds=2.0,
+        max_backoff_seconds=5.0,
+        max_retry_after_seconds=300.0,
+        jitter_ratio=0.25,
+        jitter_fn=lambda base: base,
+        inter_batch_delay_seconds=0.0,
+        sleep_fn=sep_sleeps.append,
+    )
+    assert sep_res.successful_batches == 1
+    assert sep_sleeps == [120.0]
+
+
+@pytest.mark.parametrize(
+    "oversized_exc",
+    [
+        errors.ClientError(
+            429,
+            {"error": {"message": "quota raw-secret-header"}},
+            response=SimpleNamespace(headers={"Retry-After": "86400", "Authorization": "Bearer secret"}),
+        ),
+        errors.ClientError(
+            429,
+            {"error": {"message": "quota huge-float"}},
+            response=SimpleNamespace(headers={"Retry-After": "1e308"}),
+        ),
+        errors.ClientError(
+            429,
+            {"error": {"message": "quota far-future"}},
+            response=SimpleNamespace(headers={"Retry-After": "Wed, 31 Dec 2099 23:59:59 GMT"}),
+        ),
+        errors.ClientError(
+            429,
+            {
+                "error": {
+                    "details": [
+                        {
+                            "@type": "type.googleapis.com/google.rpc.RetryInfo",
+                            "retryDelay": "999999999s",
+                        }
+                    ]
+                }
+            },
+        ),
+    ],
+)
+def test_excessive_server_retry_delay_defers_batch_cleanly_without_early_retry(
+    oversized_exc: Exception,
+) -> None:
+    chunks = [_make_chunk(0), _make_chunk(1)]
+    fake_client = _ScriptedClient([oversized_exc, None])
+    sleeps: list[float] = []
+
+    result = embed_chunks_in_batches(
+        chunks,
+        GeminiEmbeddingProvider(client=fake_client),
+        batch_size=2,
+        max_retries=6,
+        max_backoff_seconds=60.0,
+        max_retry_after_seconds=300.0,
+        inter_batch_delay_seconds=0.0,
+        sleep_fn=sleeps.append,
+    )
+
+    assert len(fake_client.models.calls) == 1
+    assert sleeps == []
+    assert result.successful_batches == 0
+    assert result.failed_batches == 1
+    assert result.failed_chunk_ids == [c.chunk_id for c in chunks]
+
+    failure = result.batch_failures[0]
+    assert failure.status_code == 429
+    assert failure.retryable is True
+    assert failure.attempts == 1
+    assert "deferred" in failure.message.lower()
+    assert "300.00s" in failure.message
+    assert "raw-secret-header" not in failure.message
+    assert "Bearer secret" not in failure.message
+
+
+def test_inter_batch_pacing_sleeps_between_batches_and_skips_after_final_batch() -> None:
+    chunks = [_make_chunk(i) for i in range(5)]
+
+    # 3 batches (2, 2, 1): sleeps 2.0s after batch 0 and batch 1, never after final batch 2.
+    multi_client = _ScriptedClient([None, None, None])
+    sleeps_multi: list[float] = []
+    result = embed_chunks_in_batches(
+        chunks,
+        GeminiEmbeddingProvider(client=multi_client),
+        batch_size=2,
+        inter_batch_delay_seconds=2.0,
+        sleep_fn=sleeps_multi.append,
+    )
+    assert result.total_batches == 3
+    assert result.successful_batches == 3
+    assert sleeps_multi == [2.0, 2.0]
+
+    # Single batch (1 total): zero pacing sleep calls.
+    single_client = _ScriptedClient([None])
+    sleeps_single: list[float] = []
+    single_res = embed_chunks_in_batches(
+        chunks[:2],
+        GeminiEmbeddingProvider(client=single_client),
+        batch_size=25,
+        inter_batch_delay_seconds=2.0,
+        sleep_fn=sleeps_single.append,
+    )
+    assert single_res.total_batches == 1
+    assert sleeps_single == []
+
+
+@pytest.mark.parametrize(
+    "bad_kwargs",
+    [
+        {"max_backoff_seconds": 0},
+        {"max_backoff_seconds": -5.0},
+        {"max_retry_after_seconds": 0},
+        {"max_retry_after_seconds": -1.0},
+        {"max_retry_after_seconds": float("inf")},
+        {"max_retry_after_seconds": float("nan")},
+        {"max_retry_after_seconds": True},
+        {"inter_batch_delay_seconds": -0.1},
+        {"inter_batch_delay_seconds": True},
+        {"jitter_ratio": -0.1},
+        {"jitter_ratio": 1.5},
+        {"jitter_fn": "not-callable"},
+    ],
+)
+def test_invalid_rate_limit_parameters_make_no_api_calls(bad_kwargs: dict[str, object]) -> None:
+    fake_client = _ScriptedClient([])
+    provider = GeminiEmbeddingProvider(client=fake_client)
+
+    with pytest.raises(EmbeddingPipelineError):
+        embed_chunks_in_batches([_make_chunk(0)], provider, **bad_kwargs)  # type: ignore[arg-type]
 
     assert fake_client.models.calls == []
