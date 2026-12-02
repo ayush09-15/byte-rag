@@ -3,38 +3,27 @@ from __future__ import annotations
 import math
 import re
 from collections.abc import Iterable, Mapping, Sequence
-from datetime import datetime, timezone
-from email.utils import parsedate_to_datetime
 
 from google import genai
 from google.genai import errors, types
 
 from app.core.config import Settings, get_settings
+from app.embeddings.base import (
+    DEFAULT_EMBEDDING_DIMENSIONS,
+    EmbeddingError,
+    is_retryable_http_status,
+    parse_http_retry_after_headers,
+    validate_embedding_vectors,
+    validate_non_blank_text,
+    validate_provider_config,
+)
 from app.schemas.chunk import EvidenceChunk
 
 DEFAULT_EMBEDDING_MODEL = "gemini-embedding-001"
-DEFAULT_EMBEDDING_DIMENSIONS = 1536
 TASK_TYPE_DOCUMENT = "RETRIEVAL_DOCUMENT"
 TASK_TYPE_QUERY = "RETRIEVAL_QUERY"
 
 _RETRY_DELAY_DURATION_RE = re.compile(r"^\s*([+-]?\d+(?:\.\d+)?)\s*(s|ms)?\s*$")
-
-
-class EmbeddingError(Exception):
-    """Raised when embedding configuration, inputs, or responses fail validation."""
-
-    def __init__(
-        self,
-        message: str,
-        *,
-        status_code: int | None = None,
-        retryable: bool | None = None,
-        retry_after_seconds: float | None = None,
-    ) -> None:
-        super().__init__(message)
-        self.status_code = status_code
-        self.retryable = retryable
-        self.retry_after_seconds = retry_after_seconds
 
 
 class GeminiEmbeddingProvider:
@@ -48,13 +37,7 @@ class GeminiEmbeddingProvider:
         dimensions: int = DEFAULT_EMBEDDING_DIMENSIONS,
         client: genai.Client | None = None,
     ) -> None:
-        if not isinstance(model, str) or not model.strip():
-            raise EmbeddingError("Embedding model name must not be empty.")
-        if isinstance(dimensions, bool) or not isinstance(dimensions, int) or dimensions <= 0:
-            raise EmbeddingError("Embedding dimensions must be a positive integer.")
-
-        self.model = model.strip()
-        self.dimensions = dimensions
+        self.model, self.dimensions = validate_provider_config(model, dimensions)
 
         if client is not None:
             self._client = client
@@ -72,7 +55,7 @@ class GeminiEmbeddingProvider:
 
     def embed_document(self, text: str) -> list[float]:
         """Generate an embedding vector for a single document text."""
-        _validate_non_blank_text(text)
+        validate_non_blank_text(text)
         return self._embed_batch([text], task_type=TASK_TYPE_DOCUMENT)[0]
 
     def embed_documents(self, texts: Iterable[str]) -> list[list[float]]:
@@ -81,10 +64,12 @@ class GeminiEmbeddingProvider:
         if not text_list:
             raise EmbeddingError("Document texts must not be empty.")
         for idx, text in enumerate(text_list):
-            _validate_non_blank_text(text, index=idx)
+            validate_non_blank_text(text, index=idx)
         return self._embed_batch(text_list, task_type=TASK_TYPE_DOCUMENT)
 
-    def embed_chunks(self, chunks: Sequence[EvidenceChunk] | Iterable[EvidenceChunk]) -> list[list[float]]:
+    def embed_chunks(
+        self, chunks: Sequence[EvidenceChunk] | Iterable[EvidenceChunk]
+    ) -> list[list[float]]:
         """Generate document embedding vectors for semantic EvidenceChunk records."""
         chunk_list = list(chunks)
         if not chunk_list:
@@ -93,7 +78,7 @@ class GeminiEmbeddingProvider:
 
     def embed_query(self, query: str) -> list[float]:
         """Generate an embedding vector for a single retrieval query."""
-        _validate_non_blank_text(query)
+        validate_non_blank_text(query)
         return self._embed_batch([query], task_type=TASK_TYPE_QUERY)[0]
 
     def _embed_batch(self, texts: list[str], *, task_type: str) -> list[list[float]]:
@@ -128,31 +113,12 @@ class GeminiEmbeddingProvider:
             ) from None
 
         embeddings = getattr(response, "embeddings", None)
-        if not embeddings or len(embeddings) != len(texts):
-            actual_count = 0 if not embeddings else len(embeddings)
-            raise EmbeddingError(
-                f"Expected {len(texts)} embedding(s), got {actual_count}."
-            )
-
-        vectors: list[list[float]] = []
-        for idx, item in enumerate(embeddings):
-            values = getattr(item, "values", None)
-            if values is None or len(values) != self.dimensions:
-                actual_dim = 0 if values is None else len(values)
-                raise EmbeddingError(
-                    f"Embedding at index {idx} has dimension {actual_dim}; expected {self.dimensions}."
-                )
-
-            vector: list[float] = []
-            for value in values:
-                if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value):
-                    raise EmbeddingError(
-                        f"Embedding at index {idx} contains non-finite or non-numeric values."
-                    )
-                vector.append(float(value))
-            vectors.append(vector)
-
-        return vectors
+        raw_vectors = [getattr(item, "values", None) for item in embeddings] if embeddings else None
+        return validate_embedding_vectors(
+            raw_vectors,
+            expected_count=len(texts),
+            expected_dimensions=self.dimensions,
+        )
 
 
 def _extract_api_status_code(exc: errors.APIError) -> int | None:
@@ -163,9 +129,7 @@ def _extract_api_status_code(exc: errors.APIError) -> int | None:
 
 
 def _is_retryable_api_error(exc: errors.APIError, status_code: int | None) -> bool:
-    if status_code == 429:
-        return True
-    if status_code is not None and 500 <= status_code < 600:
+    if is_retryable_http_status(status_code):
         return True
     if isinstance(exc, errors.ServerError):
         return True
@@ -195,44 +159,7 @@ def _extract_retry_after_seconds(exc: errors.APIError) -> float | None:
 
 
 def _parse_http_retry_after(response: object) -> float | None:
-    headers = getattr(response, "headers", None)
-    if headers is None:
-        return None
-
-    raw_value: object = None
-    if isinstance(headers, Mapping):
-        for key, value in headers.items():
-            if isinstance(key, str) and key.lower() == "retry-after":
-                raw_value = value
-                break
-    elif callable(getattr(headers, "get", None)):
-        raw_value = headers.get("retry-after") or headers.get("Retry-After")
-
-    if not isinstance(raw_value, str) or not raw_value.strip():
-        return None
-
-    text = raw_value.strip()
-    try:
-        numeric = float(text)
-    except ValueError:
-        numeric = None
-
-    if numeric is not None:
-        if math.isfinite(numeric) and numeric >= 0:
-            return numeric
-        return None
-
-    try:
-        parsed_dt = parsedate_to_datetime(text)
-    except (TypeError, ValueError, IndexError, OverflowError):
-        return None
-
-    if parsed_dt.tzinfo is None:
-        parsed_dt = parsed_dt.replace(tzinfo=timezone.utc)
-    delta = (parsed_dt.astimezone(timezone.utc) - datetime.now(timezone.utc)).total_seconds()
-    if math.isfinite(delta):
-        return max(0.0, delta)
-    return None
+    return parse_http_retry_after_headers(getattr(response, "headers", None))
 
 
 def _parse_retry_info_delay(details: object) -> float | None:
@@ -281,10 +208,4 @@ def _parse_duration_seconds(raw_delay: object) -> float | None:
     return amount / 1000.0 if unit == "ms" else amount
 
 
-def _validate_non_blank_text(text: str, *, index: int | None = None) -> None:
-    if not isinstance(text, str) or not text.strip():
-        if index is None:
-            raise EmbeddingError("Input text must not be empty or whitespace-only.")
-        raise EmbeddingError(
-            f"Input text at index {index} must not be empty or whitespace-only."
-        )
+_validate_non_blank_text = validate_non_blank_text
