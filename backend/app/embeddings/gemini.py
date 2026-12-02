@@ -18,6 +18,17 @@ TASK_TYPE_QUERY = "RETRIEVAL_QUERY"
 class EmbeddingError(Exception):
     """Raised when embedding configuration, inputs, or responses fail validation."""
 
+    def __init__(
+        self,
+        message: str,
+        *,
+        status_code: int | None = None,
+        retryable: bool | None = None,
+    ) -> None:
+        super().__init__(message)
+        self.status_code = status_code
+        self.retryable = retryable
+
 
 class GeminiEmbeddingProvider:
     """Generates document and query embeddings using Google Gemini."""
@@ -89,12 +100,21 @@ class GeminiEmbeddingProvider:
                 ),
             )
         except errors.APIError as exc:
+            status_code = _extract_api_status_code(exc)
             raise EmbeddingError(
-                f"Gemini embedding request failed ({type(exc).__name__}, code={exc.code})."
+                f"Gemini embedding request failed ({type(exc).__name__}, code={exc.code}).",
+                status_code=status_code,
+                retryable=_is_retryable_api_error(exc, status_code),
+            ) from None
+        except (TimeoutError, ConnectionError) as exc:
+            raise EmbeddingError(
+                f"Transient network error during Gemini embedding request ({type(exc).__name__}).",
+                retryable=True,
             ) from None
         except Exception as exc:  # noqa: BLE001
             raise EmbeddingError(
-                f"Unexpected error during Gemini embedding request ({type(exc).__name__})."
+                f"Unexpected error during Gemini embedding request ({type(exc).__name__}).",
+                retryable=False,
             ) from None
 
         embeddings = getattr(response, "embeddings", None)
@@ -123,6 +143,30 @@ class GeminiEmbeddingProvider:
             vectors.append(vector)
 
         return vectors
+
+
+def _extract_api_status_code(exc: errors.APIError) -> int | None:
+    code = getattr(exc, "code", None)
+    if isinstance(code, int) and not isinstance(code, bool) and code > 0:
+        return code
+    return None
+
+
+def _is_retryable_api_error(exc: errors.APIError, status_code: int | None) -> bool:
+    if status_code == 429:
+        return True
+    if status_code is not None and 500 <= status_code < 600:
+        return True
+    if isinstance(exc, errors.ServerError):
+        return True
+    if status_code is None and getattr(exc, "status", None) in {
+        "RESOURCE_EXHAUSTED",
+        "UNAVAILABLE",
+        "DEADLINE_EXCEEDED",
+        "INTERNAL",
+    }:
+        return True
+    return False
 
 
 def _validate_non_blank_text(text: str, *, index: int | None = None) -> None:
