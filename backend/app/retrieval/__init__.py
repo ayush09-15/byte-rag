@@ -1,5 +1,15 @@
 """Structured and semantic investigation retrievers for BYTE."""
 
+from app.retrieval.log_search import (
+    CLOUD_ACL_AUDIT_FILENAME,
+    DEFAULT_LOG_LIMIT,
+    MAX_LOG_LIMIT,
+    SUPPORTED_AUDIT_LOG_FILENAMES,
+    BucketExposureResult,
+    LogInvestigationError,
+    LogInvestigator,
+    LogQueryResult,
+)
 from app.retrieval.semantic_search import (
     DEFAULT_SEMANTIC_TOP_K,
     MAX_SEMANTIC_TOP_K,
@@ -22,16 +32,24 @@ from app.retrieval.sqlite_store import (
 
 __all__ = [
     "ALLOWED_SQL_OPERATIONS",
+    "BucketExposureResult",
+    "CLOUD_ACL_AUDIT_FILENAME",
     "DEFAULT_DB_SUBPATH",
+    "DEFAULT_LOG_LIMIT",
     "DEFAULT_SEMANTIC_TOP_K",
     "DEFAULT_SQL_LIMIT",
     "DEFAULT_SQL_TIMEOUT_SECONDS",
+    "LogInvestigationError",
+    "LogInvestigator",
+    "LogQueryResult",
+    "MAX_LOG_LIMIT",
     "MAX_SEMANTIC_TOP_K",
     "MAX_SQL_LIMIT",
     "SQLQueryResult",
     "SQL_SOURCE_FILE",
     "SQLiteInvestigationError",
     "SQLiteReadOnlyInvestigator",
+    "SUPPORTED_AUDIT_LOG_FILENAMES",
     "SemanticRetriever",
     "SemanticSearchError",
     "SemanticSearchHit",
