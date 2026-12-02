@@ -72,3 +72,23 @@ def test_pinecone_settings_defaults_when_absent(
     assert settings.pinecone_api_key is None
     assert settings.pinecone_index_name == "byte-semantic-evidence"
     assert settings.pinecone_namespace == "mwi"
+
+
+def test_cohere_api_key_loads_from_root_dotenv_and_defaults_to_none(
+    tmp_path: Path,
+    monkeypatch,
+) -> None:
+    monkeypatch.delenv("COHERE_API_KEY", raising=False)
+    env_file = tmp_path / ".env"
+    env_file.write_text("COHERE_API_KEY=test-cohere-key\n", encoding="utf-8")
+    monkeypatch.setattr(config, "REPO_ROOT", tmp_path)
+
+    loaded = Settings(_env_file=config.REPO_ROOT / ".env")
+    assert isinstance(loaded.cohere_api_key, SecretStr)
+    assert loaded.cohere_api_key.get_secret_value() == "test-cohere-key"
+    assert "test-cohere-key" not in repr(loaded)
+    assert "test-cohere-key" not in str(loaded.cohere_api_key)
+
+    env_file.write_text("APP_NAME=BYTE Test\n", encoding="utf-8")
+    absent = Settings(_env_file=config.REPO_ROOT / ".env")
+    assert absent.cohere_api_key is None

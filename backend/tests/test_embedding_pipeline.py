@@ -4,6 +4,7 @@ from types import SimpleNamespace
 import pytest
 from google.genai import errors
 
+from app.embeddings.cohere import CohereEmbeddingProvider
 from app.embeddings.gemini import (
     DEFAULT_EMBEDDING_DIMENSIONS,
     EmbeddingError,
@@ -659,3 +660,61 @@ def test_invalid_rate_limit_parameters_make_no_api_calls(bad_kwargs: dict[str, o
         embed_chunks_in_batches([_make_chunk(0)], provider, **bad_kwargs)  # type: ignore[arg-type]
 
     assert fake_client.models.calls == []
+
+
+def test_shared_batch_pipeline_works_with_cohere_provider_and_retry_after() -> None:
+    from cohere.errors import TooManyRequestsError
+    from cohere.types import EmbedByTypeResponseEmbeddings
+
+    class _ScriptedCohereClient:
+        def __init__(self) -> None:
+            self.calls: list[dict[str, object]] = []
+
+        def embed(self, *, model, texts, input_type, output_dimension, embedding_types):
+            call_idx = len(self.calls)
+            self.calls.append(
+                {
+                    "model": model,
+                    "texts": list(texts),
+                    "input_type": input_type,
+                    "output_dimension": output_dimension,
+                    "embedding_types": list(embedding_types),
+                }
+            )
+            if call_idx == 0:
+                raise TooManyRequestsError(
+                    body={"message": "cohere rate limit secret-body"},
+                    headers={"Retry-After": "4", "Authorization": "Bearer secret"},
+                )
+            vectors = [_vector_for_text(t, output_dimension) for t in texts]
+            return SimpleNamespace(
+                embeddings=EmbedByTypeResponseEmbeddings(float_=vectors)
+            )
+
+    chunks = [_make_chunk(i) for i in range(3)]
+    cohere_client = _ScriptedCohereClient()
+    provider = CohereEmbeddingProvider(client=cohere_client)
+    sleeps: list[float] = []
+
+    result = embed_chunks_in_batches(
+        chunks,
+        provider,
+        batch_size=2,
+        max_retries=2,
+        initial_backoff_seconds=1.0,
+        jitter_ratio=0.0,
+        inter_batch_delay_seconds=1.5,
+        sleep_fn=sleeps.append,
+    )
+
+    assert result.total_batches == 2
+    assert result.successful_batches == 2
+    assert result.failed_batches == 0
+    # Retry wait 4.0s (server Retry-After), inter-batch delay 1.5s, no sleep after batch 1.
+    assert sleeps == [4.0, 1.5]
+    assert len(cohere_client.calls) == 3
+    assert all(call["input_type"] == "search_document" for call in cohere_client.calls)
+    assert all(call["output_dimension"] == 1536 for call in cohere_client.calls)
+    assert [e.chunk_id for e in result.embeddings] == [c.chunk_id for c in chunks]
+    for chunk, item in zip(chunks, result.embeddings, strict=True):
+        assert item.vector == _vector_for_text(chunk.content)

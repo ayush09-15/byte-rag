@@ -28,6 +28,8 @@ from app.ingestion.chunking import (  # noqa: E402
 )
 from app.ingestion.semantic import SemanticIngestionError  # noqa: E402
 from app.vectorstore.indexing import (  # noqa: E402
+    DEFAULT_EMBEDDING_PROVIDER,
+    SUPPORTED_EMBEDDING_PROVIDERS,
     SemanticIndexingError,
     SemanticIndexResult,
     index_semantic_corpus,
@@ -47,6 +49,12 @@ def _build_parser() -> argparse.ArgumentParser:
         type=Path,
         default=None,
         help="Optional override for dataset root directory (defaults to Settings.resolved_dataset_dir).",
+    )
+    parser.add_argument(
+        "--provider",
+        choices=SUPPORTED_EMBEDDING_PROVIDERS,
+        default=DEFAULT_EMBEDDING_PROVIDER,
+        help=f"Embedding provider to use (default: {DEFAULT_EMBEDDING_PROVIDER}).",
     )
     parser.add_argument(
         "--dry-run",
@@ -177,6 +185,7 @@ def _print_report(result: SemanticIndexResult) -> None:
     mode = "dry-run" if result.dry_run else "live"
     print(f"Semantic indexing completed ({mode})")
     print(f"Dataset directory: {result.dataset_dir}")
+    print(f"Embedding provider: {result.provider_name}")
     print(f"Target Pinecone index: {result.index_name}")
     print(f"Target Pinecone namespace: {result.namespace}")
     _print_counts("Semantic Evidence loaded", result.evidence_count, result.evidence_counts_by_source)
@@ -217,6 +226,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     try:
         result = index_semantic_corpus(
             dataset_dir=args.dataset_dir,
+            provider_name=args.provider,
             chunk_size=args.chunk_size,
             chunk_overlap=args.chunk_overlap,
             embedding_batch_size=args.embedding_batch_size,
