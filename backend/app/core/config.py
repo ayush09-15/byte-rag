@@ -1,7 +1,8 @@
 from functools import lru_cache
+import math
 from pathlib import Path
 
-from pydantic import Field, SecretStr
+from pydantic import Field, SecretStr, field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 # backend/app/core/config.py -> parents[3] resolves to the repository root (byte-rag/)
@@ -26,11 +27,58 @@ class Settings(BaseSettings):
     pinecone_index_name: str = "byte-semantic-evidence"
     pinecone_namespace: str = "mwi"
 
+    chat_provider: str = "cohere"
+    cohere_chat_model: str = "command-a-03-2025"
+    cohere_chat_timeout_seconds: float = 45.0
+    cohere_chat_max_tokens: int = 2048
+    cohere_chat_temperature: float = 0.0
+
     model_config = SettingsConfigDict(
         env_file=REPO_ROOT / ".env",
         env_file_encoding="utf-8",
         extra="ignore",
     )
+
+    @field_validator("chat_provider", "cohere_chat_model")
+    @classmethod
+    def _validate_non_blank_str(cls, value: str) -> str:
+        cleaned = value.strip()
+        if not cleaned:
+            raise ValueError("Configuration value must not be empty or whitespace-only.")
+        return cleaned
+
+    @field_validator(
+        "cohere_chat_timeout_seconds",
+        "cohere_chat_max_tokens",
+        "cohere_chat_temperature",
+        mode="before",
+    )
+    @classmethod
+    def _reject_boolean_numbers(cls, value: object) -> object:
+        if isinstance(value, bool):
+            raise ValueError("Numeric configuration setting must not be a boolean.")
+        return value
+
+    @field_validator("cohere_chat_timeout_seconds")
+    @classmethod
+    def _validate_timeout_seconds(cls, value: float) -> float:
+        if isinstance(value, bool) or not math.isfinite(value) or value <= 0:
+            raise ValueError("cohere_chat_timeout_seconds must be a finite number > 0.")
+        return float(value)
+
+    @field_validator("cohere_chat_max_tokens")
+    @classmethod
+    def _validate_max_tokens(cls, value: int) -> int:
+        if isinstance(value, bool) or value <= 0:
+            raise ValueError("cohere_chat_max_tokens must be a positive integer.")
+        return int(value)
+
+    @field_validator("cohere_chat_temperature")
+    @classmethod
+    def _validate_temperature(cls, value: float) -> float:
+        if isinstance(value, bool) or not math.isfinite(value) or value < 0:
+            raise ValueError("cohere_chat_temperature must be a finite number >= 0.")
+        return float(value)
 
     @property
     def repo_root(self) -> Path:
