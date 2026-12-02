@@ -15,6 +15,7 @@ from app.embeddings.gemini import EmbeddingError  # noqa: E402
 from app.embeddings.pipeline import (  # noqa: E402
     DEFAULT_EMBEDDING_BATCH_SIZE,
     DEFAULT_MAX_RETRIES,
+    BatchFailure,
     EmbeddingPipelineError,
 )
 from app.ingestion.chunking import (  # noqa: E402
@@ -88,6 +89,7 @@ def _build_parser() -> argparse.ArgumentParser:
 
 
 MAX_FAILED_CHUNK_ID_PREVIEW = 20
+MAX_BATCH_FAILURE_PREVIEW = 20
 
 
 def _print_counts(heading: str, total: int, counts_by_source: dict[str, int]) -> None:
@@ -115,6 +117,38 @@ def _print_failed_chunk_ids(
         print(f"Failed embedding chunk IDs: {preview}", file=stream)
 
 
+def _print_batch_failures(
+    batch_failures: Sequence[BatchFailure],
+    *,
+    limit: int = MAX_BATCH_FAILURE_PREVIEW,
+    stream=sys.stdout,
+) -> None:
+    if not batch_failures:
+        return
+    print("Failed batch details:", file=stream)
+    for failure in batch_failures[:limit]:
+        parts = [
+            f"chunks={len(failure.chunk_ids)}",
+            f"error_type={failure.error_type}",
+        ]
+        if failure.status_code is not None:
+            parts.append(f"status={failure.status_code}")
+        parts.extend(
+            [
+                f"retryable={failure.retryable}",
+                f"attempts={failure.attempts}",
+                f"message={' '.join(failure.message.splitlines())}",
+            ]
+        )
+        print(
+            f"  - Batch {failure.batch_index + 1}: {', '.join(parts)}",
+            file=stream,
+        )
+    omitted = len(batch_failures) - limit
+    if omitted > 0:
+        print(f"  ... ({omitted} more failed batch(es) omitted)", file=stream)
+
+
 def _print_report(result: SemanticIndexResult) -> None:
     mode = "dry-run" if result.dry_run else "live"
     print(f"Semantic indexing completed ({mode})")
@@ -133,6 +167,11 @@ def _print_report(result: SemanticIndexResult) -> None:
             f"failed_chunks={len(emb.failed_chunk_ids)}"
         )
         _print_failed_chunk_ids(emb.failed_chunk_ids, limit=10, stream=sys.stdout)
+        _print_batch_failures(
+            emb.batch_failures,
+            limit=MAX_BATCH_FAILURE_PREVIEW,
+            stream=sys.stdout,
+        )
 
     if result.upsert_result is not None:
         ups = result.upsert_result
@@ -183,6 +222,11 @@ def main(argv: Sequence[str] | None = None) -> int:
             _print_failed_chunk_ids(
                 emb.failed_chunk_ids,
                 limit=MAX_FAILED_CHUNK_ID_PREVIEW,
+                stream=sys.stderr,
+            )
+            _print_batch_failures(
+                emb.batch_failures,
+                limit=MAX_BATCH_FAILURE_PREVIEW,
                 stream=sys.stderr,
             )
         return 1

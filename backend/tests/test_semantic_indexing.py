@@ -523,5 +523,79 @@ def test_cli_strict_failure_prints_truncated_failed_ids_without_secrets(
     assert "doc:Policy.pdf:p1:c19" in captured.err
     assert "doc:Policy.pdf:p1:c20" not in captured.err
     assert "5 more omitted" in captured.err
+    assert "Failed batch details:" in captured.err
+    assert (
+        "Batch 1: chunks=25, error_type=EmbeddingError, status=403, "
+        "retryable=False, attempts=1, message=Gemini embedding request failed (ClientError, code=403)."
+    ) in captured.err
     assert "live-google-secret-value" not in captured.err
     assert "live-pinecone-secret-value" not in captured.err
+
+
+def test_cli_batch_failure_preview_limit_20_and_partial_report_display(
+    tmp_path: Path,
+    capsys,
+    monkeypatch,
+) -> None:
+    from app.embeddings.pipeline import BatchFailure, EmbeddingPipelineResult
+    from app.vectorstore.pinecone_store import PineconeUpsertResult
+
+    batch_failures = [
+        BatchFailure(
+            batch_index=i,
+            chunk_ids=(f"doc:Policy.pdf:p1:c{i}", f"doc:Policy.pdf:p1:c{i}_b"),
+            error_type="EmbeddingError" if i < 20 else "TimeoutError",
+            status_code=429 if i % 2 == 0 else None,
+            retryable=True,
+            attempts=4,
+            message="Gemini embedding request failed (ClientError, code=429)."
+            if i % 2 == 0
+            else "Transient network error during batch embedding (TimeoutError).",
+        )
+        for i in range(23)
+    ]
+    failed_ids = [cid for bf in batch_failures for cid in bf.chunk_ids]
+    partial_emb = EmbeddingPipelineResult(
+        embeddings=[],
+        embeddings_by_chunk_id={},
+        failed_chunk_ids=failed_ids,
+        batch_failures=batch_failures,
+        total_chunks=50,
+        total_batches=25,
+        completed_batches=25,
+        successful_batches=2,
+        failed_batches=23,
+    )
+    partial_res = SemanticIndexResult(
+        dataset_dir=tmp_path,
+        index_name="byte-semantic-evidence",
+        namespace="mwi",
+        dry_run=False,
+        evidence_count=10,
+        evidence_counts_by_source={"document": 10},
+        chunk_count=50,
+        chunk_counts_by_source={"document": 50},
+        embedding_result=partial_emb,
+        upsert_result=PineconeUpsertResult(
+            index_name="byte-semantic-evidence",
+            namespace="mwi",
+            total_chunks=4,
+            upserted_count=4,
+            batch_count=1,
+            upserted_chunk_ids=("ok-1", "ok-2", "ok-3", "ok-4"),
+            skipped_chunk_ids=tuple(failed_ids),
+        ),
+    )
+
+    monkeypatch.setattr(ingest_semantic_corpus, "index_semantic_corpus", lambda **kwargs: partial_res)
+    exit_code = ingest_semantic_corpus.main(["--allow-partial"])
+    captured = capsys.readouterr()
+
+    assert exit_code == 0
+    assert captured.err == ""
+    assert "Failed batch details:" in captured.out
+    assert "Batch 1: chunks=2, error_type=EmbeddingError, status=429, retryable=True, attempts=4" in captured.out
+    assert "Batch 2: chunks=2, error_type=EmbeddingError, retryable=True, attempts=4" in captured.out
+    assert "Batch 20:" in captured.out
+    assert "Batch 21:" not in captured.out
+    assert "3 more failed batch(es) omitted" in captured.out
