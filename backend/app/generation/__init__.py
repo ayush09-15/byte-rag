@@ -5,6 +5,7 @@ from app.generation.answer_generator import (
     AnswerGenerationError,
     AnswerGenerator,
 )
+from app.generation.cohere_provider import DEFAULT_COHERE_CHAT_MODEL, CohereChatProvider
 from app.generation.models import AnswerStatus, CitedClaim, GeneratedAnswer
 from app.generation.provider import ChatProvider, ChatProviderError
 
@@ -15,6 +16,8 @@ __all__ = [
     "ChatProvider",
     "ChatProviderError",
     "CitedClaim",
+    "CohereChatProvider",
+    "DEFAULT_COHERE_CHAT_MODEL",
     "DEFAULT_MAX_EVIDENCES_IN_PROMPT",
     "GeneratedAnswer",
 ]
