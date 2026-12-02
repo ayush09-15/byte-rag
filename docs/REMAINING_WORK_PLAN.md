@@ -46,7 +46,7 @@ All core backend ingestion, vector store, retrieval, synthesis, and API layers u
 ### Phase 1 — Live Investigation Validation (`P0 - Highest`)
 
 #### Task 1.1 — Live Validation: Sample Question 1 (CR-208 / PAY-8801 KYC Exception)
-- **Status**: `PR opened` (tested & verified on `feat/phase1-live-validation-fixes`)
+- **Status**: `Verified` (merged in PR #28 at `11f0dd1`)
 - **Priority**: `P0 - Highest`
 - **Dependencies**: Task 0 merged; local FastAPI server running; valid `.env` credentials (`PINECONE_API_KEY`, `COHERE_API_KEY`, `DATASET_DIR`)
 - **Files likely involved**:
@@ -60,7 +60,7 @@ All core backend ingestion, vector store, retrieval, synthesis, and API layers u
 - **Estimated effort**: Small–Medium (1–1.5 hrs)
 
 #### Task 1.2 — Live Validation: Sample Question 2 (Public S3 Bucket Exposure)
-- **Status**: `PR opened` (tested & verified on `feat/phase1-live-validation-fixes`)
+- **Status**: `Verified` (merged in PR #28 at `11f0dd1`)
 - **Priority**: `P0 - Highest`
 - **Dependencies**: Task 1.1
 - **Files likely involved**:
@@ -72,7 +72,7 @@ All core backend ingestion, vector store, retrieval, synthesis, and API layers u
 - **Estimated effort**: Small–Medium (1–1.5 hrs)
 
 #### Task 1.3 — Targeted Retrieval or Grounding Fixes from Live Q1/Q2 Findings
-- **Status**: `PR opened` (`385 passed, 6 skipped` offline; live Q1 & Q2 re-verified on `feat/phase1-live-validation-fixes`)
+- **Status**: `Verified` (merged in PR #28 at `11f0dd1`)
 - **Priority**: `P0 - Highest`
 - **Dependencies**: Tasks 1.1 & 1.2
 - **Files likely involved**:
@@ -92,7 +92,7 @@ All core backend ingestion, vector store, retrieval, synthesis, and API layers u
 ### Phase 2 — Retrieval Completeness & API Evidence Support (`P1 - High`)
 
 #### Task 2.1 — Deterministic CSV Event Retrieval Integration (`gifting_events.csv`, `payment_gateway.csv`)
-- **Status**: `Not started`
+- **Status**: `PR opened` (`391 passed, 6 skipped` on branch `feat/csv-retrieval`)
 - **Priority**: `P1 - High`
 - **Dependencies**: Phase 1 complete
 - **Current finding**: `backend/app/ingestion/loaders/csv_events.py` loads and validates both CSVs (`SourceType.CSV`, `[LOG: <file>:<line>]`), but `LogInvestigator` currently rejects `.csv` files (`SUPPORTED_AUDIT_LOG_FILENAMES` excludes them) and `InvestigationOrchestrator` does not query CSV events.

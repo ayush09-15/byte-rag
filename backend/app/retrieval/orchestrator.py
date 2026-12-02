@@ -6,6 +6,11 @@ from dataclasses import dataclass
 from typing import TypeVar
 
 from app.core.config import Settings, get_settings
+from app.retrieval.csv_search import (
+    CsvEventInvestigator,
+    CsvInvestigationError,
+    CsvQueryResult,
+)
 from app.retrieval.log_search import (
     BucketExposureResult,
     LogInvestigationError,
@@ -102,8 +107,19 @@ _CREATOR_ID_RE = re.compile(r"\bCR-\d+\b", re.IGNORECASE)
 _PAYOUT_ID_RE = re.compile(r"\bPAY-\d+\b", re.IGNORECASE)
 _EMP_ID_RE = re.compile(r"\bEMP-\d+\b", re.IGNORECASE)
 _INCIDENT_ID_RE = re.compile(r"\bINC-\d{4}-\d+\b", re.IGNORECASE)
+_TXN_ID_RE = re.compile(r"\bTXN-\d+\b", re.IGNORECASE)
+_VIEWER_ID_RE = re.compile(r"\bVWR-\d+\b", re.IGNORECASE)
+_GATEWAY_REF_RE = re.compile(r"\bPGW-\d+\b", re.IGNORECASE)
 _IPV4_RE = re.compile(r"\b(?:(?:25[0-5]|2[0-4]\d|1?\d?\d)\.){3}(?:25[0-5]|2[0-4]\d|1?\d?\d)\b")
 _S3_BUCKET_RE = re.compile(r"\bs3://([a-z0-9][a-z0-9._-]{1,61}[a-z0-9])\b", re.IGNORECASE)
+_GIFTING_CSV_RE = re.compile(
+    r"\b(?:gifting|gifts?|super[_ ]?crowns?|star[_ ]?badges?|viewers?|gifting_events)\b",
+    re.IGNORECASE,
+)
+_GATEWAY_CSV_RE = re.compile(
+    r"\b(?:payment[_ ]?gateway|gateway[_ ]?ref|chargebacks?|declined|error[_ ]?code|payment_gateway)\b",
+    re.IGNORECASE,
+)
 
 
 class InvestigationError(Exception):
@@ -135,6 +151,7 @@ class InvestigationResult:
     log_results: tuple[LogQueryResult | BucketExposureResult, ...]
     source_outcomes: tuple[SourceOutcome, ...]
     source_errors: dict[str, str]
+    csv_results: tuple[CsvQueryResult, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -145,6 +162,9 @@ class _ExtractedEntities:
     incident_ids: tuple[str, ...]
     ip_addresses: tuple[str, ...]
     bucket: str | None
+    txn_ids: tuple[str, ...] = ()
+    viewer_ids: tuple[str, ...] = ()
+    gateway_refs: tuple[str, ...] = ()
 
     @property
     def has_structured_entities(self) -> bool:
@@ -155,11 +175,14 @@ class _ExtractedEntities:
             or self.incident_ids
             or self.ip_addresses
             or self.bucket
+            or self.txn_ids
+            or self.viewer_ids
+            or self.gateway_refs
         )
 
 
 class InvestigationOrchestrator:
-    """Deterministic multi-source investigation coordinator over SQL, semantic, and log retrievers."""
+    """Deterministic multi-source investigation coordinator over SQL, semantic, log, and CSV retrievers."""
 
     def __init__(
         self,
@@ -168,6 +191,7 @@ class InvestigationOrchestrator:
         sql_investigator: SQLiteReadOnlyInvestigator | None = None,
         semantic_retriever: SemanticRetriever | None = None,
         log_investigator: LogInvestigator | None = None,
+        csv_investigator: CsvEventInvestigator | None = None,
         default_semantic_top_k: int = DEFAULT_SEMANTIC_TOP_K,
         default_source_top_k: int = DEFAULT_ORCHESTRATOR_SOURCE_TOP_K,
     ) -> None:
@@ -183,6 +207,7 @@ class InvestigationOrchestrator:
         self._sql_investigator = sql_investigator
         self._semantic_retriever = semantic_retriever
         self._log_investigator = log_investigator
+        self._csv_investigator = csv_investigator
 
     def investigate(
         self,
@@ -205,7 +230,7 @@ class InvestigationOrchestrator:
             raise InvestigationError("limit must be a positive integer when provided.")
 
         entities = _extract_entities(normalized_question)
-        route, run_payout, run_s3, run_sql, run_log = _classify_route(
+        route, run_payout, run_s3, run_sql, run_log, run_gifting_csv, run_gateway_csv = _classify_route(
             normalized_question,
             entities,
         )
@@ -215,6 +240,8 @@ class InvestigationOrchestrator:
             selected_sources_list.append("sql")
         if run_log:
             selected_sources_list.append("log")
+        if run_gifting_csv or run_gateway_csv:
+            selected_sources_list.append("csv")
         selected_sources_list.append("semantic")
         selected_sources = tuple(selected_sources_list)
 
@@ -222,6 +249,7 @@ class InvestigationOrchestrator:
         broad_sql_results: list[SQLQueryResult] = []
         semantic_results: list[SemanticSearchResult] = []
         log_results: list[LogQueryResult | BucketExposureResult] = []
+        csv_results: list[CsvQueryResult] = []
         outcomes: list[SourceOutcome] = []
         errors_by_source: dict[str, list[str]] = {}
         sql_investigator: SQLiteReadOnlyInvestigator | None = None
@@ -243,6 +271,18 @@ class InvestigationOrchestrator:
                 entities=entities,
                 limit=limit,
                 log_results=log_results,
+                outcomes=outcomes,
+                errors_by_source=errors_by_source,
+            )
+
+        if "csv" in selected_sources:
+            self._run_csv_steps(
+                question=normalized_question,
+                run_gifting=run_gifting_csv,
+                run_gateway=run_gateway_csv,
+                entities=entities,
+                limit=limit,
+                csv_results=csv_results,
                 outcomes=outcomes,
                 errors_by_source=errors_by_source,
             )
@@ -276,6 +316,8 @@ class InvestigationOrchestrator:
             _collect_evidences(evidence_by_id, sql_res.evidences)
         for log_res in log_results:
             _collect_evidences(evidence_by_id, log_res.evidences)
+        for csv_res in csv_results:
+            _collect_evidences(evidence_by_id, csv_res.evidences)
         for sem_res in semantic_results:
             _collect_evidences(evidence_by_id, sem_res.evidences)
 
@@ -294,6 +336,7 @@ class InvestigationOrchestrator:
             log_results=tuple(log_results),
             source_outcomes=tuple(outcomes),
             source_errors=source_errors,
+            csv_results=tuple(csv_results),
         )
 
     def _resolve_settings(self) -> Settings:
@@ -315,6 +358,11 @@ class InvestigationOrchestrator:
         if self._log_investigator is None:
             self._log_investigator = LogInvestigator(settings=self._resolve_settings())
         return self._log_investigator
+
+    def _get_csv_investigator(self) -> CsvEventInvestigator:
+        if self._csv_investigator is None:
+            self._csv_investigator = CsvEventInvestigator(settings=self._resolve_settings())
+        return self._csv_investigator
 
     def _execute_source_call(
         self,
@@ -615,6 +663,120 @@ class InvestigationOrchestrator:
             if res is not None:
                 log_results.append(res)
 
+    def _run_csv_steps(
+        self,
+        *,
+        question: str,
+        run_gifting: bool,
+        run_gateway: bool,
+        entities: _ExtractedEntities,
+        limit: int | None,
+        csv_results: list[CsvQueryResult],
+        outcomes: list[SourceOutcome],
+        errors_by_source: dict[str, list[str]],
+    ) -> None:
+        csv = self._execute_source_call(
+            source="csv",
+            operation="init",
+            fn=self._get_csv_investigator,
+            expected_error_type=CsvInvestigationError,
+            outcomes=outcomes,
+            errors_by_source=errors_by_source,
+        )
+        if csv is None:
+            return
+        outcomes.pop()
+
+        if run_gifting:
+            queried_gifting = False
+            for cid in entities.creator_ids:
+                queried_gifting = True
+                res = self._execute_source_call(
+                    source="csv",
+                    operation=f"gifting_events:creator:{cid}",
+                    fn=lambda c=cid: csv.gifting_events(creator_id=c, limit=limit),
+                    expected_error_type=CsvInvestigationError,
+                    outcomes=outcomes,
+                    errors_by_source=errors_by_source,
+                )
+                if res is not None:
+                    csv_results.append(res)
+            for vid in entities.viewer_ids:
+                queried_gifting = True
+                res = self._execute_source_call(
+                    source="csv",
+                    operation=f"gifting_events:viewer:{vid}",
+                    fn=lambda v=vid: csv.gifting_events(viewer_id=v, limit=limit),
+                    expected_error_type=CsvInvestigationError,
+                    outcomes=outcomes,
+                    errors_by_source=errors_by_source,
+                )
+                if res is not None:
+                    csv_results.append(res)
+            for ip in entities.ip_addresses:
+                queried_gifting = True
+                res = self._execute_source_call(
+                    source="csv",
+                    operation=f"gifting_events:ip:{ip}",
+                    fn=lambda addr=ip: csv.gifting_events(viewer_ip=addr, limit=limit),
+                    expected_error_type=CsvInvestigationError,
+                    outcomes=outcomes,
+                    errors_by_source=errors_by_source,
+                )
+                if res is not None:
+                    csv_results.append(res)
+            if not queried_gifting:
+                res = self._execute_source_call(
+                    source="csv",
+                    operation="gifting_events",
+                    fn=lambda: csv.gifting_events(limit=limit),
+                    expected_error_type=CsvInvestigationError,
+                    outcomes=outcomes,
+                    errors_by_source=errors_by_source,
+                )
+                if res is not None:
+                    csv_results.append(res)
+
+        if run_gateway:
+            queried_gateway = False
+            for tid in entities.txn_ids:
+                queried_gateway = True
+                res = self._execute_source_call(
+                    source="csv",
+                    operation=f"payment_gateway_events:txn:{tid}",
+                    fn=lambda t=tid: csv.payment_gateway_events(txn_id=t, limit=limit),
+                    expected_error_type=CsvInvestigationError,
+                    outcomes=outcomes,
+                    errors_by_source=errors_by_source,
+                )
+                if res is not None:
+                    csv_results.append(res)
+            for ref in entities.gateway_refs:
+                queried_gateway = True
+                res = self._execute_source_call(
+                    source="csv",
+                    operation=f"payment_gateway_events:ref:{ref}",
+                    fn=lambda r=ref: csv.payment_gateway_events(gateway_ref=r, limit=limit),
+                    expected_error_type=CsvInvestigationError,
+                    outcomes=outcomes,
+                    errors_by_source=errors_by_source,
+                )
+                if res is not None:
+                    csv_results.append(res)
+            if not queried_gateway:
+                lower_q = question.lower()
+                failed_only = "FAILED" if any(k in lower_q for k in ("fail", "declin", "error")) else None
+                res = self._execute_source_call(
+                    source="csv",
+                    operation="payment_gateway_events",
+                    fn=lambda: csv.payment_gateway_events(status=failed_only, limit=limit),
+                    expected_error_type=CsvInvestigationError,
+                    outcomes=outcomes,
+                    errors_by_source=errors_by_source,
+                )
+                if res is not None:
+                    csv_results.append(res)
+
     def _run_semantic_steps(
         self,
         *,
@@ -734,6 +896,9 @@ def _extract_entities(question: str) -> _ExtractedEntities:
     payout_ids = tuple(dict.fromkeys(m.upper() for m in _PAYOUT_ID_RE.findall(question)))
     emp_ids = tuple(dict.fromkeys(m.upper() for m in _EMP_ID_RE.findall(question)))
     incident_ids = tuple(dict.fromkeys(m.upper() for m in _INCIDENT_ID_RE.findall(question)))
+    txn_ids = tuple(dict.fromkeys(m.upper() for m in _TXN_ID_RE.findall(question)))
+    viewer_ids = tuple(dict.fromkeys(m.upper() for m in _VIEWER_ID_RE.findall(question)))
+    gateway_refs = tuple(dict.fromkeys(m.upper() for m in _GATEWAY_REF_RE.findall(question)))
     ip_addresses = tuple(dict.fromkeys(_IPV4_RE.findall(question)))
     bucket_match = _S3_BUCKET_RE.search(question)
     bucket = bucket_match.group(1).lower() if bucket_match else None
@@ -744,26 +909,33 @@ def _extract_entities(question: str) -> _ExtractedEntities:
         incident_ids=incident_ids,
         ip_addresses=ip_addresses,
         bucket=bucket,
+        txn_ids=txn_ids,
+        viewer_ids=viewer_ids,
+        gateway_refs=gateway_refs,
     )
 
 
 def _classify_route(
     question: str,
     entities: _ExtractedEntities,
-) -> tuple[str, bool, bool, bool, bool]:
-    """Return (route, run_payout, run_s3, run_sql, run_log) deterministically."""
+) -> tuple[str, bool, bool, bool, bool, bool, bool]:
+    """Return (route, run_payout, run_s3, run_sql, run_log, run_gifting_csv, run_gateway_csv) deterministically."""
     is_payout = bool(
         _PAYOUT_PRIMARY_RE.search(question) or _CREATOR_PAYOUT_CONTEXT_RE.search(question)
     )
     is_s3 = bool(_S3_EXPOSURE_RE.search(question))
+    run_gifting_csv = bool(entities.viewer_ids or _GIFTING_CSV_RE.search(question))
+    run_gateway_csv = bool(
+        entities.txn_ids or entities.gateway_refs or _GATEWAY_CSV_RE.search(question)
+    )
 
     if is_payout and is_s3:
-        return "hybrid_fallback", True, True, True, True
+        return "hybrid_fallback", True, True, True, True, run_gifting_csv, run_gateway_csv
     if is_payout:
-        return "payout_kyc", True, False, True, False
+        return "payout_kyc", True, False, True, False, run_gifting_csv, run_gateway_csv
     if is_s3:
-        return "s3_exposure", False, True, False, True
-    if entities.has_structured_entities:
+        return "s3_exposure", False, True, False, True, run_gifting_csv, run_gateway_csv
+    if entities.has_structured_entities or run_gifting_csv or run_gateway_csv:
         run_sql = bool(entities.creator_ids or entities.payout_ids or entities.emp_ids)
         run_log = bool(
             entities.emp_ids
@@ -773,8 +945,16 @@ def _classify_route(
             or entities.bucket
         )
         run_s3_from_bucket = bool(entities.bucket)
-        return "hybrid_fallback", False, run_s3_from_bucket, run_sql, run_log
-    return "semantic", False, False, False, False
+        return (
+            "hybrid_fallback",
+            False,
+            run_s3_from_bucket,
+            run_sql,
+            run_log,
+            run_gifting_csv,
+            run_gateway_csv,
+        )
+    return "semantic", False, False, False, False, False, False
 
 
 def _collect_evidences(
@@ -862,6 +1042,9 @@ def _build_question_entity_patterns(entities: _ExtractedEntities) -> tuple[re.Pa
         *entities.payout_ids,
         *entities.emp_ids,
         *entities.incident_ids,
+        *entities.txn_ids,
+        *entities.viewer_ids,
+        *entities.gateway_refs,
         *entities.ip_addresses,
     ]
     if entities.bucket:
