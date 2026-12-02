@@ -8,12 +8,22 @@
 venv/
 __pycache__/
 *.py[cod]
+*$py.class
+*.egg-info/
+.eggs/
+build/
 .pytest_cache/
 .mypy_cache/
+.ruff_cache/
+.coverage
+htmlcov/
 
 # Frontend
 node_modules/
 dist/
+.vite/
+*.tsbuildinfo
+coverage/
 
 # IDE
 .vscode/
