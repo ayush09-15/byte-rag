@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import re
-from collections.abc import Callable
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from typing import TypeVar
 
@@ -17,6 +17,7 @@ from app.retrieval.semantic_search import (
     MAX_SEMANTIC_TOP_K,
     SemanticRetriever,
     SemanticSearchError,
+    SemanticSearchHit,
     SemanticSearchResult,
 )
 from app.retrieval.sqlite_store import (
@@ -29,11 +30,56 @@ from app.schemas.evidence import Evidence, SourceType
 _T = TypeVar("_T")
 
 DEFAULT_ORCHESTRATOR_SOURCE_TOP_K = 3
+DEFAULT_MIN_MEANINGFUL_SEMANTIC_SCORE = 0.60
 _REQUIRED_SEMANTIC_COVERAGE_TYPES: tuple[SourceType, ...] = (
     SourceType.DOCUMENT,
     SourceType.EMAIL,
     SourceType.SLACK,
 )
+_TOPICAL_STOPWORDS: frozenset[str] = frozenset(
+    {
+        "about",
+        "all",
+        "and",
+        "any",
+        "are",
+        "can",
+        "could",
+        "despite",
+        "did",
+        "does",
+        "for",
+        "from",
+        "had",
+        "has",
+        "have",
+        "how",
+        "into",
+        "many",
+        "much",
+        "our",
+        "should",
+        "still",
+        "that",
+        "the",
+        "their",
+        "there",
+        "these",
+        "this",
+        "those",
+        "was",
+        "were",
+        "what",
+        "when",
+        "where",
+        "which",
+        "who",
+        "why",
+        "with",
+        "would",
+    }
+)
+_WORD_TOKEN_RE = re.compile(r"[a-z0-9]+")
 
 _PAYOUT_PRIMARY_RE = re.compile(
     r"\b(?:payouts?|kyc|unverified\s+(?:kyc|creator)|platform\s+fee|net\s+inr|gross|"
@@ -172,18 +218,21 @@ class InvestigationOrchestrator:
         selected_sources_list.append("semantic")
         selected_sources = tuple(selected_sources_list)
 
-        sql_results: list[SQLQueryResult] = []
+        targeted_sql_results: list[SQLQueryResult] = []
+        broad_sql_results: list[SQLQueryResult] = []
         semantic_results: list[SemanticSearchResult] = []
         log_results: list[LogQueryResult | BucketExposureResult] = []
         outcomes: list[SourceOutcome] = []
         errors_by_source: dict[str, list[str]] = {}
+        sql_investigator: SQLiteReadOnlyInvestigator | None = None
 
         if "sql" in selected_sources:
-            self._run_sql_steps(
+            sql_investigator = self._run_sql_steps(
                 run_payout=run_payout,
                 entities=entities,
                 limit=limit,
-                sql_results=sql_results,
+                targeted_sql_results=targeted_sql_results,
+                broad_sql_results=broad_sql_results,
                 outcomes=outcomes,
                 errors_by_source=errors_by_source,
             )
@@ -200,12 +249,27 @@ class InvestigationOrchestrator:
 
         self._run_semantic_steps(
             question=normalized_question,
+            entities=entities,
             top_k=effective_top_k,
             ensure_modality_coverage=(route != "semantic"),
             semantic_results=semantic_results,
             outcomes=outcomes,
             errors_by_source=errors_by_source,
         )
+
+        if sql_investigator is not None:
+            self._run_discovered_sql_followups(
+                sql=sql_investigator,
+                entities=entities,
+                limit=limit,
+                targeted_sql_results=targeted_sql_results,
+                broad_sql_results=broad_sql_results,
+                semantic_results=semantic_results,
+                outcomes=outcomes,
+                errors_by_source=errors_by_source,
+            )
+
+        sql_results = [*targeted_sql_results, *broad_sql_results]
 
         evidence_by_id: dict[str, Evidence] = {}
         for sql_res in sql_results:
@@ -309,10 +373,11 @@ class InvestigationOrchestrator:
         run_payout: bool,
         entities: _ExtractedEntities,
         limit: int | None,
-        sql_results: list[SQLQueryResult],
+        targeted_sql_results: list[SQLQueryResult],
+        broad_sql_results: list[SQLQueryResult],
         outcomes: list[SourceOutcome],
         errors_by_source: dict[str, list[str]],
-    ) -> None:
+    ) -> SQLiteReadOnlyInvestigator | None:
         sql = self._execute_source_call(
             source="sql",
             operation="init",
@@ -322,9 +387,88 @@ class InvestigationOrchestrator:
             errors_by_source=errors_by_source,
         )
         if sql is None:
-            return
+            return None
         # Remove successful init outcome so outcomes reflect actual executed operations.
         outcomes.pop()
+
+        queried_payouts: set[str] = set()
+        queried_creators: set[str] = set()
+        queried_employees: set[str] = set()
+
+        for payout_id in entities.payout_ids:
+            queried_payouts.add(payout_id)
+            res = self._execute_source_call(
+                source="sql",
+                operation=f"payout_detail:{payout_id}",
+                fn=lambda pid=payout_id: sql.payout_detail(pid),
+                expected_error_type=SQLiteInvestigationError,
+                outcomes=outcomes,
+                errors_by_source=errors_by_source,
+            )
+            if res is not None:
+                targeted_sql_results.append(res)
+
+        discovered_from_payouts = tuple(
+            dict.fromkeys(
+                str(row["creator_id"]).upper()
+                for sql_res in targeted_sql_results
+                for row in sql_res.rows
+                if row.get("creator_id")
+            )
+        )
+        all_target_creators = tuple(dict.fromkeys((*entities.creator_ids, *discovered_from_payouts)))
+
+        for creator_id in all_target_creators:
+            queried_creators.add(creator_id)
+            overview = self._execute_source_call(
+                source="sql",
+                operation=f"creator_overview:{creator_id}",
+                fn=lambda cid=creator_id: sql.creator_overview(cid),
+                expected_error_type=SQLiteInvestigationError,
+                outcomes=outcomes,
+                errors_by_source=errors_by_source,
+            )
+            if overview is not None:
+                targeted_sql_results.append(overview)
+
+            payouts = self._execute_source_call(
+                source="sql",
+                operation=f"creator_payouts:{creator_id}",
+                fn=lambda cid=creator_id: sql.creator_payouts(cid, limit=limit),
+                expected_error_type=SQLiteInvestigationError,
+                outcomes=outcomes,
+                errors_by_source=errors_by_source,
+            )
+            if payouts is not None:
+                targeted_sql_results.append(payouts)
+
+            overrides = self._execute_source_call(
+                source="sql",
+                operation=f"fraud_overrides_by_creator:{creator_id}",
+                fn=lambda cid=creator_id: sql.fraud_overrides_by_creator(cid, limit=limit),
+                expected_error_type=SQLiteInvestigationError,
+                outcomes=outcomes,
+                errors_by_source=errors_by_source,
+            )
+            if overrides is not None:
+                targeted_sql_results.append(overrides)
+
+        emitted_ids = _collect_sql_evidence_ids(targeted_sql_results)
+        for emp_id in entities.emp_ids:
+            if f"sql:employees:{emp_id}" in emitted_ids:
+                continue
+            queried_employees.add(emp_id)
+            emp = self._execute_source_call(
+                source="sql",
+                operation=f"employee_profile:{emp_id}",
+                fn=lambda eid=emp_id: sql.employee_profile(eid),
+                expected_error_type=SQLiteInvestigationError,
+                outcomes=outcomes,
+                errors_by_source=errors_by_source,
+            )
+            if emp is not None:
+                targeted_sql_results.append(emp)
+                emitted_ids.update(ev.evidence_id for ev in emp.evidences)
 
         if run_payout:
             res = self._execute_source_call(
@@ -336,9 +480,33 @@ class InvestigationOrchestrator:
                 errors_by_source=errors_by_source,
             )
             if res is not None:
-                sql_results.append(res)
+                broad_sql_results.append(res)
 
-        for payout_id in entities.payout_ids:
+        return sql
+
+    def _run_discovered_sql_followups(
+        self,
+        *,
+        sql: SQLiteReadOnlyInvestigator,
+        entities: _ExtractedEntities,
+        limit: int | None,
+        targeted_sql_results: list[SQLQueryResult],
+        broad_sql_results: list[SQLQueryResult],
+        semantic_results: list[SemanticSearchResult],
+        outcomes: list[SourceOutcome],
+        errors_by_source: dict[str, list[str]],
+    ) -> None:
+        emitted_ids = _collect_sql_evidence_ids([*targeted_sql_results, *broad_sql_results])
+        discovered_creators, discovered_payouts, discovered_employees = _extract_discovered_sql_entities(
+            entities=entities,
+            targeted_sql_results=targeted_sql_results,
+            semantic_results=semantic_results,
+            emitted_ids=emitted_ids,
+        )
+
+        for payout_id in discovered_payouts[:5]:
+            if f"sql:payouts:{payout_id}" in emitted_ids:
+                continue
             res = self._execute_source_call(
                 source="sql",
                 operation=f"payout_detail:{payout_id}",
@@ -348,43 +516,38 @@ class InvestigationOrchestrator:
                 errors_by_source=errors_by_source,
             )
             if res is not None:
-                sql_results.append(res)
+                targeted_sql_results.append(res)
+                emitted_ids.update(ev.evidence_id for ev in res.evidences)
 
-        for creator_id in entities.creator_ids:
-            overview = self._execute_source_call(
-                source="sql",
-                operation=f"creator_overview:{creator_id}",
-                fn=lambda cid=creator_id: sql.creator_overview(cid),
-                expected_error_type=SQLiteInvestigationError,
-                outcomes=outcomes,
-                errors_by_source=errors_by_source,
-            )
-            if overview is not None:
-                sql_results.append(overview)
+        for creator_id in discovered_creators[:5]:
+            if f"sql:creators:{creator_id}" in emitted_ids:
+                continue
+            for op_name, fn in (
+                (f"creator_overview:{creator_id}", lambda cid=creator_id: sql.creator_overview(cid)),
+                (
+                    f"creator_payouts:{creator_id}",
+                    lambda cid=creator_id: sql.creator_payouts(cid, limit=limit),
+                ),
+                (
+                    f"fraud_overrides_by_creator:{creator_id}",
+                    lambda cid=creator_id: sql.fraud_overrides_by_creator(cid, limit=limit),
+                ),
+            ):
+                res = self._execute_source_call(
+                    source="sql",
+                    operation=op_name,
+                    fn=fn,
+                    expected_error_type=SQLiteInvestigationError,
+                    outcomes=outcomes,
+                    errors_by_source=errors_by_source,
+                )
+                if res is not None:
+                    targeted_sql_results.append(res)
+                    emitted_ids.update(ev.evidence_id for ev in res.evidences)
 
-            payouts = self._execute_source_call(
-                source="sql",
-                operation=f"creator_payouts:{creator_id}",
-                fn=lambda cid=creator_id: sql.creator_payouts(cid, limit=limit),
-                expected_error_type=SQLiteInvestigationError,
-                outcomes=outcomes,
-                errors_by_source=errors_by_source,
-            )
-            if payouts is not None:
-                sql_results.append(payouts)
-
-            overrides = self._execute_source_call(
-                source="sql",
-                operation=f"fraud_overrides_by_creator:{creator_id}",
-                fn=lambda cid=creator_id: sql.fraud_overrides_by_creator(cid, limit=limit),
-                expected_error_type=SQLiteInvestigationError,
-                outcomes=outcomes,
-                errors_by_source=errors_by_source,
-            )
-            if overrides is not None:
-                sql_results.append(overrides)
-
-        for emp_id in entities.emp_ids:
+        for emp_id in discovered_employees[:5]:
+            if f"sql:employees:{emp_id}" in emitted_ids:
+                continue
             emp = self._execute_source_call(
                 source="sql",
                 operation=f"employee_profile:{emp_id}",
@@ -394,7 +557,8 @@ class InvestigationOrchestrator:
                 errors_by_source=errors_by_source,
             )
             if emp is not None:
-                sql_results.append(emp)
+                targeted_sql_results.append(emp)
+                emitted_ids.update(ev.evidence_id for ev in emp.evidences)
 
     def _run_log_steps(
         self,
@@ -455,6 +619,7 @@ class InvestigationOrchestrator:
         self,
         *,
         question: str,
+        entities: _ExtractedEntities,
         top_k: int,
         ensure_modality_coverage: bool,
         semantic_results: list[SemanticSearchResult],
@@ -473,35 +638,81 @@ class InvestigationOrchestrator:
             return
         outcomes.pop()
 
-        primary = self._execute_source_call(
-            source="semantic",
-            operation="search",
-            fn=lambda: semantic.search(question, top_k=top_k),
-            expected_error_type=SemanticSearchError,
-            outcomes=outcomes,
-            errors_by_source=errors_by_source,
+        supports_vector_reuse = callable(getattr(semantic, "embed_query", None)) and callable(
+            getattr(semantic, "search_with_vector", None)
         )
+        query_vector: list[float] | None = None
+
+        if supports_vector_reuse:
+            query_vector = self._execute_source_call(
+                source="semantic",
+                operation="embed_query",
+                fn=lambda: semantic.embed_query(question),
+                expected_error_type=SemanticSearchError,
+                outcomes=outcomes,
+                errors_by_source=errors_by_source,
+            )
+            if query_vector is None:
+                return
+            outcomes.pop()
+            primary = self._execute_source_call(
+                source="semantic",
+                operation="search",
+                fn=lambda vec=query_vector: semantic.search_with_vector(
+                    question,
+                    vec,
+                    top_k=top_k,
+                ),
+                expected_error_type=SemanticSearchError,
+                outcomes=outcomes,
+                errors_by_source=errors_by_source,
+            )
+        else:
+            primary = self._execute_source_call(
+                source="semantic",
+                operation="search",
+                fn=lambda: semantic.search(question, top_k=top_k),
+                expected_error_type=SemanticSearchError,
+                outcomes=outcomes,
+                errors_by_source=errors_by_source,
+            )
+
         if primary is None or not ensure_modality_coverage:
             if primary is not None:
                 semantic_results.append(primary)
             return
 
         semantic_results.append(primary)
-        represented_types = {ev.source_type for ev in primary.evidences}
-        missing_types = [
-            st for st in _REQUIRED_SEMANTIC_COVERAGE_TYPES if st not in represented_types
+        uncovered_types = [
+            st
+            for st in _REQUIRED_SEMANTIC_COVERAGE_TYPES
+            if not _has_meaningful_modality_coverage(
+                primary.hits,
+                source_type=st,
+                question=question,
+                entities=entities,
+            )
         ]
         supplement_top_k = min(self.default_source_top_k, top_k)
 
-        for source_type in missing_types:
-            supp = self._execute_source_call(
-                source="semantic",
-                operation=f"search[{source_type.value}]",
-                fn=lambda st=source_type: semantic.search(
+        for source_type in uncovered_types:
+            if supports_vector_reuse and query_vector is not None:
+                search_fn = lambda st=source_type, vec=query_vector: semantic.search_with_vector(
+                    question,
+                    vec,
+                    top_k=supplement_top_k,
+                    source_types=[st],
+                )
+            else:
+                search_fn = lambda st=source_type: semantic.search(
                     question,
                     top_k=supplement_top_k,
                     source_types=[st],
-                ),
+                )
+            supp = self._execute_source_call(
+                source="semantic",
+                operation=f"search[{source_type.value}]",
+                fn=search_fn,
                 expected_error_type=SemanticSearchError,
                 outcomes=outcomes,
                 errors_by_source=errors_by_source,
@@ -573,3 +784,186 @@ def _collect_evidences(
     for ev in evidences:
         if ev.evidence_id not in out:
             out[ev.evidence_id] = ev
+
+
+def _collect_sql_evidence_ids(sql_results: list[SQLQueryResult]) -> set[str]:
+    return {ev.evidence_id for res in sql_results for ev in res.evidences}
+
+
+def _extract_discovered_sql_entities(
+    *,
+    entities: _ExtractedEntities,
+    targeted_sql_results: list[SQLQueryResult],
+    semantic_results: list[SemanticSearchResult],
+    emitted_ids: set[str],
+) -> tuple[tuple[str, ...], tuple[str, ...], tuple[str, ...]]:
+    discovered_creators: list[str] = []
+    discovered_payouts: list[str] = []
+    discovered_employees: list[str] = []
+
+    def _add_creator(cid: str) -> None:
+        normalized = cid.upper()
+        if f"sql:creators:{normalized}" not in emitted_ids and normalized not in discovered_creators:
+            discovered_creators.append(normalized)
+
+    def _add_payout(pid: str) -> None:
+        normalized = pid.upper()
+        if f"sql:payouts:{normalized}" not in emitted_ids and normalized not in discovered_payouts:
+            discovered_payouts.append(normalized)
+
+    def _add_emp(eid: str) -> None:
+        normalized = eid.upper()
+        if f"sql:employees:{normalized}" not in emitted_ids and normalized not in discovered_employees:
+            discovered_employees.append(normalized)
+
+    for sql_res in targeted_sql_results:
+        for row in sql_res.rows:
+            for key in ("approver_manager_id", "analyst_manager_id", "manager_id", "channel_updated_by"):
+                val = row.get(key)
+                if isinstance(val, str) and _EMP_ID_RE.fullmatch(val.strip()):
+                    _add_emp(val.strip())
+
+    target_patterns = tuple(
+        re.compile(rf"\b{re.escape(tok)}\b", re.IGNORECASE)
+        for tok in (*entities.creator_ids, *entities.payout_ids, *entities.emp_ids)
+    )
+    for sem_res in semantic_results:
+        for ev in sem_res.evidences:
+            if target_patterns and not any(pat.search(ev.content) for pat in target_patterns):
+                continue
+            for cid in _CREATOR_ID_RE.findall(ev.content):
+                _add_creator(cid)
+            for pid in _PAYOUT_ID_RE.findall(ev.content):
+                _add_payout(pid)
+            for eid in _EMP_ID_RE.findall(ev.content):
+                _add_emp(eid)
+
+    return tuple(discovered_creators), tuple(discovered_payouts), tuple(discovered_employees)
+
+
+def _iter_metadata_text(value: object) -> list[str]:
+    texts: list[str] = []
+    if isinstance(value, str):
+        texts.append(value)
+    elif isinstance(value, Mapping):
+        for key, item in value.items():
+            if isinstance(key, str):
+                texts.append(key)
+            texts.extend(_iter_metadata_text(item))
+    elif isinstance(value, (list, tuple)):
+        for item in value:
+            texts.extend(_iter_metadata_text(item))
+    return texts
+
+
+def _build_question_entity_patterns(entities: _ExtractedEntities) -> tuple[re.Pattern[str], ...]:
+    tokens: list[str] = [
+        *entities.creator_ids,
+        *entities.payout_ids,
+        *entities.emp_ids,
+        *entities.incident_ids,
+        *entities.ip_addresses,
+    ]
+    if entities.bucket:
+        tokens.append(f"s3://{entities.bucket}")
+        tokens.append(entities.bucket)
+    return tuple(
+        re.compile(
+            rf"(?<![A-Za-z0-9_-])(?<![A-Za-z0-9_-]\.){re.escape(tok)}(?![A-Za-z0-9_-]|\.[A-Za-z0-9_-])",
+            re.IGNORECASE,
+        )
+        for tok in dict.fromkeys(tokens)
+    )
+
+
+def _normalize_topical_token(token: str) -> str:
+    lowered = token.lower()
+    if len(lowered) < 4:
+        return lowered
+    if lowered.endswith("ies") and len(lowered) >= 5:
+        return lowered[:-3] + "y"
+    if lowered.endswith("ied") and len(lowered) >= 5:
+        return lowered[:-3] + "y"
+    if lowered.endswith("ing") and len(lowered) >= 7:
+        return lowered[:-3]
+    if lowered.endswith("ure") and len(lowered) >= 7:
+        return lowered[:-3]
+    if lowered.endswith("ed") and len(lowered) >= 6:
+        return lowered[:-2]
+    if lowered.endswith("ly") and len(lowered) >= 6:
+        return lowered[:-2]
+    if lowered.endswith("es") and len(lowered) >= 5:
+        return lowered[:-2]
+    if lowered.endswith("s") and not lowered.endswith("ss"):
+        return lowered[:-1]
+    return lowered
+
+
+def _extract_topical_tokens(
+    text: str,
+    *,
+    excluded_tokens: frozenset[str] = frozenset(),
+) -> frozenset[str]:
+    normalized: set[str] = set()
+    for raw in _WORD_TOKEN_RE.findall(text.lower()):
+        if len(raw) < 2 or raw.isdigit():
+            continue
+        if raw in _TOPICAL_STOPWORDS or raw in excluded_tokens:
+            continue
+        stem = _normalize_topical_token(raw)
+        if stem in _TOPICAL_STOPWORDS or stem in excluded_tokens:
+            continue
+        normalized.add(stem)
+    return frozenset(normalized)
+
+
+def _hit_has_meaningful_relevance(
+    hit: SemanticSearchHit,
+    *,
+    entity_patterns: Sequence[re.Pattern[str]],
+    topical_tokens: frozenset[str],
+    min_score: float = DEFAULT_MIN_MEANINGFUL_SEMANTIC_SCORE,
+) -> bool:
+    ev = hit.evidence
+    parts = [ev.content, ev.citation, ev.source_file, ev.source_record_id or ""]
+    parts.extend(_iter_metadata_text(ev.metadata))
+    haystack = " ".join(parts)
+
+    if entity_patterns and any(pat.search(haystack) for pat in entity_patterns):
+        return True
+
+    if hit.score < min_score or not topical_tokens:
+        return False
+
+    hit_tokens = _extract_topical_tokens(haystack)
+    return bool(topical_tokens & hit_tokens)
+
+
+def _has_meaningful_modality_coverage(
+    hits: Sequence[SemanticSearchHit],
+    *,
+    source_type: SourceType,
+    question: str,
+    entities: _ExtractedEntities,
+    min_score: float = DEFAULT_MIN_MEANINGFUL_SEMANTIC_SCORE,
+) -> bool:
+    type_hits = [hit for hit in hits if hit.source_type == source_type]
+    if not type_hits:
+        return False
+
+    entity_patterns = _build_question_entity_patterns(entities)
+    excluded: set[str] = set()
+    for tok in (*entities.creator_ids, *entities.payout_ids, *entities.emp_ids, *entities.incident_ids):
+        for piece in _WORD_TOKEN_RE.findall(tok.lower()):
+            excluded.add(piece)
+    topical_tokens = _extract_topical_tokens(question, excluded_tokens=frozenset(excluded))
+
+    return any(
+        _hit_has_meaningful_relevance(
+            hit,
+            entity_patterns=entity_patterns,
+            topical_tokens=topical_tokens,
+            min_score=min_score,
+        )
+        for hit in type_hits
+    )

@@ -563,3 +563,556 @@ def test_empty_results_and_invalid_inputs(tmp_path: Path) -> None:
 
     with pytest.raises(InvestigationError, match="default_semantic_top_k"):
         InvestigationOrchestrator(default_semantic_top_k=0)
+
+
+def test_target_entity_sql_ordering_discovery_and_no_redundant_employee_queries(
+    tmp_path: Path,
+) -> None:
+    dataset_root = _create_sample_dataset(tmp_path / "mwi_dataset")
+    db_path = dataset_root / "database" / "mwi_enterprise.db"
+    conn = sqlite3.connect(db_path)
+    try:
+        # Insert EMP-031 (Account Manager) and unrelated larger unverified paid payouts
+        # that would otherwise outrank PAY-8801 in ORDER BY net_inr DESC.
+        conn.execute(
+            "INSERT INTO employees VALUES (?, ?, ?, ?, ?, ?, ?)",
+            (
+                "EMP-031",
+                "Arjun Sen",
+                "Account Manager",
+                "Creator Partnerships",
+                "arjun.sen@mwi.in",
+                None,
+                "10.42.6.31",
+            ),
+        )
+        for i in range(1, 6):
+            cid = f"CR-9{i:02d}"
+            pid = f"PAY-99{i:02d}"
+            conn.execute(
+                "INSERT INTO creators VALUES (?, ?, ?, ?, ?, ?, ?)",
+                (cid, f"OtherCreator{i}", "Gold", 1000 * i, "PENDING", None, 70),
+            )
+            conn.execute(
+                "INSERT INTO payouts VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                (pid, cid, 900000.0 + i, 200000.0, 700000.0 + i, "PAID", "EMP-015", "2026-10-01T00:00:00Z"),
+            )
+        conn.commit()
+    finally:
+        conn.close()
+
+    doc_hit = _make_hit(
+        "doc:Monetization_Policy.pdf:p2:c0",
+        source_type=SourceType.DOCUMENT,
+        citation="[DOC: Monetization_Policy.pdf#p2]",
+        source_file="documents/Monetization_Policy.pdf",
+        content="Major creator payouts require VERIFIED KYC.",
+    )
+    email_hit = _make_hit(
+        "email:EM-0412:c0",
+        source_type=SourceType.EMAIL,
+        citation="[EMAIL: EM-0412]",
+        source_file="emails/emails.json",
+        content="Arjun Sen (EMP-031) escalated CR-208 payout PAY-8801 for exception review.",
+    )
+    slack_hit = _make_hit(
+        "slack:SL-0190:c0",
+        source_type=SourceType.SLACK,
+        citation="[SLACK: SL-0190]",
+        source_file="slack/messages.json",
+        content="Discussed PAY-8801 and EMP-031 escalation in #finance-ops.",
+    )
+    stub_semantic = _StubSemanticRetriever(by_filter={None: [doc_hit, email_hit, slack_hit]})
+    settings = _make_settings(dataset_root)
+
+    orchestrator = InvestigationOrchestrator(
+        settings=settings,
+        sql_investigator=SQLiteReadOnlyInvestigator(settings=settings),
+        semantic_retriever=stub_semantic,  # type: ignore[arg-type]
+        log_investigator=LogInvestigator(settings=settings),
+    )
+
+    result = orchestrator.investigate(
+        "Why did AetherStream (CR-208) receive PAY-8801 despite pending KYC? Did EMP-040 approve it?",
+        limit=2,
+    )
+
+    operations = [outcome.operation for outcome in result.source_outcomes]
+    assert operations.index("payout_detail:PAY-8801") < operations.index("unverified_paid_payouts")
+    assert operations.index("creator_overview:CR-208") < operations.index("unverified_paid_payouts")
+    # EMP-040 was already retrieved by payout_detail:PAY-8801, so no redundant employee_profile query.
+    assert "employee_profile:EMP-040" not in operations
+    # EMP-031 was discovered from semantic evidence tying to CR-208/PAY-8801 and fetched automatically.
+    assert "employee_profile:EMP-031" in operations
+
+    # Explicit limit still honored on broad discovery.
+    unverified_res = next(r for r in result.sql_results if r.query_name == "unverified_paid_payouts")
+    assert len(unverified_res.rows) == 2
+
+    # Target evidence precedes unrelated payouts and carries full details + semantic coverage.
+    assert result.citations.index("[SQL: payouts:PAY-8801]") < result.citations.index("[SQL: payouts:PAY-9905]")
+    assert result.citations.index("[SQL: employees:EMP-031]") < result.citations.index("[SQL: payouts:PAY-9905]")
+    assert "[SQL: creators:CR-208]" in result.citations
+    assert "[SQL: payouts:PAY-8801]" in result.citations
+    assert "[SQL: employees:EMP-031]" in result.citations
+    assert "[DOC: Monetization_Policy.pdf#p2]" in result.citations
+    assert "[EMAIL: EM-0412]" in result.citations
+    assert "[SLACK: SL-0190]" in result.citations
+
+    pay_ev = next(ev for ev in result.evidences if ev.evidence_id == "sql:payouts:PAY-8801")
+    assert "gross=INR 600,000.00" in pay_ev.content
+    assert "platform_fee=INR 180,000.00" in pay_ev.content
+    assert "net=INR 420,000.00" in pay_ev.content
+
+
+def test_tangential_high_scoring_hits_trigger_bounded_modality_fallback(
+    tmp_path: Path,
+) -> None:
+    dataset_root = _create_sample_dataset(tmp_path / "mwi_dataset")
+    settings = _make_settings(dataset_root)
+
+    # Two unrelated high-scoring DOCUMENT hits + one tangential high-scoring SLACK hit + empty EMAIL.
+    tangential_doc_1 = _make_hit(
+        "doc:Office_Catering.pdf:p1:c0",
+        source_type=SourceType.DOCUMENT,
+        citation="[DOC: Office_Catering.pdf#p1]",
+        source_file="documents/Office_Catering.pdf",
+        content="Catering schedules for Friday cafeteria service and catch-of-the-day specials.",
+        score=0.95,
+    )
+    tangential_doc_2 = _make_hit(
+        "doc:Parking_Rules.pdf:p1:c0",
+        source_type=SourceType.DOCUMENT,
+        citation="[DOC: Parking_Rules.pdf#p1]",
+        source_file="documents/Parking_Rules.pdf",
+        content="Basement parking passes renew quarterly for staff vehicles.",
+        score=0.91,
+    )
+    tangential_slack = _make_hit(
+        "slack:SL-0009:c0",
+        source_type=SourceType.SLACK,
+        citation="[SLACK: SL-0009]",
+        source_file="slack/messages.json",
+        content="Random team lunch hangout thread in #general.",
+        score=0.88,
+    )
+
+    policy_doc = _make_hit(
+        "doc:Monetization_Policy.pdf:p2:c0",
+        source_type=SourceType.DOCUMENT,
+        citation="[DOC: Monetization_Policy.pdf#p2]",
+        source_file="documents/Monetization_Policy.pdf",
+        content="Creator payouts require verified KYC before release.",
+        score=0.84,
+    )
+    relevant_email = _make_hit(
+        "email:EM-0412:c0",
+        source_type=SourceType.EMAIL,
+        citation="[EMAIL: EM-0412]",
+        source_file="emails/emails.json",
+        content="Exception release requested for CR-208 PAY-8801.",
+        score=0.82,
+    )
+    relevant_slack = _make_hit(
+        "slack:SL-0190:c0",
+        source_type=SourceType.SLACK,
+        citation="[SLACK: SL-0190]",
+        source_file="slack/messages.json",
+        content="Discussed PAY-8801 override approval in #finance-ops.",
+        score=0.81,
+    )
+
+    stub_semantic = _StubSemanticRetriever(
+        by_filter={
+            None: [tangential_doc_1, tangential_doc_2, tangential_slack],
+            (SourceType.DOCUMENT,): [policy_doc],
+            (SourceType.EMAIL,): [relevant_email],
+            (SourceType.SLACK,): [relevant_slack],
+        }
+    )
+
+    orchestrator = InvestigationOrchestrator(
+        settings=settings,
+        sql_investigator=SQLiteReadOnlyInvestigator(settings=settings),
+        semantic_retriever=stub_semantic,  # type: ignore[arg-type]
+        log_investigator=LogInvestigator(settings=settings),
+    )
+
+    # Note "cat" in question tests no accidental substring match against "catering" / "catch".
+    result = orchestrator.investigate(
+        "Why did AetherStream (CR-208) receive payout PAY-8801 despite pending KYC cat check?"
+    )
+
+    called_filters = [c["source_types"] for c in stub_semantic.calls]
+    assert called_filters == [
+        None,
+        (SourceType.DOCUMENT,),
+        (SourceType.EMAIL,),
+        (SourceType.SLACK,),
+    ]
+    assert "[DOC: Monetization_Policy.pdf#p2]" in result.citations
+    assert "[EMAIL: EM-0412]" in result.citations
+    assert "[SLACK: SL-0190]" in result.citations
+
+
+def test_relevant_entity_and_topical_hits_avoid_unnecessary_fallback(
+    tmp_path: Path,
+) -> None:
+    dataset_root = _create_sample_dataset(tmp_path / "mwi_dataset")
+    settings = _make_settings(dataset_root)
+
+    # 1. Exact entity match counts even below score threshold (0.50);
+    # 2. Topical overlap requires adequate score (>= 0.60); low-score topical hit triggers fallback.
+    entity_hit_low_score = _make_hit(
+        "slack:SL-0190:c0",
+        source_type=SourceType.SLACK,
+        citation="[SLACK: SL-0190]",
+        source_file="slack/messages.json",
+        content="Flagged PAY-8801 exception for review.",
+        score=0.50,
+    )
+    topical_doc_good = _make_hit(
+        "doc:Monetization_Policy.pdf:p2:c0",
+        source_type=SourceType.DOCUMENT,
+        citation="[DOC: Monetization_Policy.pdf#p2]",
+        source_file="documents/Monetization_Policy.pdf",
+        content="Major payouts require verified KYC status.",
+        score=0.65,
+    )
+    topical_email_too_low = _make_hit(
+        "email:EM-0001:c0",
+        source_type=SourceType.EMAIL,
+        citation="[EMAIL: EM-0001]",
+        source_file="emails/emails.json",
+        content="General payout schedule note.",
+        score=0.45,
+    )
+    fallback_email = _make_hit(
+        "email:EM-0412:c0",
+        source_type=SourceType.EMAIL,
+        citation="[EMAIL: EM-0412]",
+        source_file="emails/emails.json",
+        content="Approved exception for CR-208.",
+        score=0.89,
+    )
+
+    stub_semantic = _StubSemanticRetriever(
+        by_filter={
+            None: [entity_hit_low_score, topical_doc_good, topical_email_too_low],
+            (SourceType.EMAIL,): [fallback_email],
+        }
+    )
+
+    orchestrator = InvestigationOrchestrator(
+        settings=settings,
+        sql_investigator=SQLiteReadOnlyInvestigator(settings=settings),
+        semantic_retriever=stub_semantic,  # type: ignore[arg-type]
+        log_investigator=LogInvestigator(settings=settings),
+    )
+
+    result = orchestrator.investigate(
+        "Why did CR-208 receive payout PAY-8801 despite pending KYC?"
+    )
+
+    # Only EMAIL fell back (low score 0.45 without entity match); SLACK (entity) and DOC (topical + 0.65) avoided fallback.
+    assert [c["source_types"] for c in stub_semantic.calls] == [None, (SourceType.EMAIL,)]
+    assert "[EMAIL: EM-0412]" in result.citations
+
+
+def test_single_cohere_query_embedding_reused_across_primary_and_fallbacks(
+    tmp_path: Path,
+) -> None:
+    from types import SimpleNamespace
+    from cohere.core.api_error import ApiError
+    from app.embeddings import CohereEmbeddingProvider, DEFAULT_EMBEDDING_DIMENSIONS
+    from app.retrieval import SemanticRetriever
+    from app.vectorstore import PineconeQueryMatch
+
+    dataset_root = _create_sample_dataset(tmp_path / "mwi_dataset")
+    settings = _make_settings(dataset_root)
+
+    embed_calls: list[dict[str, Any]] = []
+    query_calls: list[dict[str, Any]] = []
+
+    class _CountingCohereClient:
+        def embed(self, **kwargs: Any) -> SimpleNamespace:
+            embed_calls.append(kwargs)
+            return SimpleNamespace(
+                embeddings=SimpleNamespace(float_=[[0.3] * DEFAULT_EMBEDDING_DIMENSIONS])
+            )
+
+    matches_by_filter: dict[str | None, list[PineconeQueryMatch]] = {
+        None: [
+            PineconeQueryMatch(
+                chunk_id="doc:Parking.pdf:p1:c0",
+                score=0.92,
+                citation="[DOC: Parking.pdf#p1]",
+                parent_evidence_id="doc:Parking.pdf:p1",
+                source_type="document",
+                source_file="documents/Parking.pdf",
+                chunk_index=0,
+                total_chunks=1,
+                content="Parking garage hours and badge rules.",
+                metadata={
+                    "chunk_id": "doc:Parking.pdf:p1:c0",
+                    "parent_evidence_id": "doc:Parking.pdf:p1",
+                    "source_type": "document",
+                    "source_file": "documents/Parking.pdf",
+                    "citation": "[DOC: Parking.pdf#p1]",
+                    "content": "Parking garage hours and badge rules.",
+                },
+            )
+        ],
+        "document": [
+            PineconeQueryMatch(
+                chunk_id="doc:Monetization_Policy.pdf:p2:c0",
+                score=0.87,
+                citation="[DOC: Monetization_Policy.pdf#p2]",
+                parent_evidence_id="doc:Monetization_Policy.pdf:p2",
+                source_type="document",
+                source_file="documents/Monetization_Policy.pdf",
+                chunk_index=0,
+                total_chunks=1,
+                content="Verified KYC is mandatory prior to creator payouts.",
+                metadata={
+                    "chunk_id": "doc:Monetization_Policy.pdf:p2:c0",
+                    "parent_evidence_id": "doc:Monetization_Policy.pdf:p2",
+                    "source_type": "document",
+                    "source_file": "documents/Monetization_Policy.pdf",
+                    "citation": "[DOC: Monetization_Policy.pdf#p2]",
+                    "content": "Verified KYC is mandatory prior to creator payouts.",
+                },
+            )
+        ],
+        "email": [
+            PineconeQueryMatch(
+                chunk_id="email:EM-0412:c0",
+                score=0.86,
+                citation="[EMAIL: EM-0412]",
+                parent_evidence_id="email:EM-0412",
+                source_type="email",
+                source_file="emails/emails.json",
+                chunk_index=0,
+                total_chunks=1,
+                content="Exception email for CR-208 PAY-8801.",
+                metadata={
+                    "chunk_id": "email:EM-0412:c0",
+                    "parent_evidence_id": "email:EM-0412",
+                    "source_type": "email",
+                    "source_file": "emails/emails.json",
+                    "source_record_id": "EM-0412",
+                    "citation": "[EMAIL: EM-0412]",
+                    "content": "Exception email for CR-208 PAY-8801.",
+                },
+            )
+        ],
+        "slack": [
+            PineconeQueryMatch(
+                chunk_id="slack:SL-0190:c0",
+                score=0.85,
+                citation="[SLACK: SL-0190]",
+                parent_evidence_id="slack:SL-0190",
+                source_type="slack",
+                source_file="slack/messages.json",
+                chunk_index=0,
+                total_chunks=1,
+                content="Finance ops Slack thread on PAY-8801.",
+                metadata={
+                    "chunk_id": "slack:SL-0190:c0",
+                    "parent_evidence_id": "slack:SL-0190",
+                    "source_type": "slack",
+                    "source_file": "slack/messages.json",
+                    "source_record_id": "SL-0190",
+                    "citation": "[SLACK: SL-0190]",
+                    "content": "Finance ops Slack thread on PAY-8801.",
+                },
+            )
+        ],
+    }
+
+    class _FakeVectorStore:
+        dimension = DEFAULT_EMBEDDING_DIMENSIONS
+        index_name = "byte-semantic-evidence"
+        namespace = "mwi"
+
+        def query(
+            self,
+            vector: list[float],
+            *,
+            top_k: int,
+            metadata_filter: dict[str, Any] | None = None,
+            namespace: str | None = None,
+            include_values: bool = False,
+        ) -> list[PineconeQueryMatch]:
+            query_calls.append(
+                {
+                    "vector": list(vector),
+                    "top_k": top_k,
+                    "metadata_filter": metadata_filter,
+                    "namespace": namespace,
+                }
+            )
+            filter_type = (
+                metadata_filter["source_type"]["$eq"]
+                if metadata_filter is not None
+                else None
+            )
+            return list(matches_by_filter.get(filter_type, []))
+
+    semantic = SemanticRetriever(
+        settings=settings,
+        embedding_provider=CohereEmbeddingProvider(client=_CountingCohereClient()),
+        vector_store=_FakeVectorStore(),  # type: ignore[arg-type]
+    )
+    orchestrator = InvestigationOrchestrator(
+        settings=settings,
+        sql_investigator=SQLiteReadOnlyInvestigator(settings=settings),
+        semantic_retriever=semantic,
+        log_investigator=LogInvestigator(settings=settings),
+    )
+
+    res = orchestrator.investigate("Why did AetherStream (CR-208) receive payout PAY-8801 despite pending KYC?")
+
+    # Single Cohere embed call reused across 1 primary + 3 fallback Pinecone queries.
+    assert len(embed_calls) == 1
+    assert len(query_calls) == 4
+    assert [q["metadata_filter"] for q in query_calls] == [
+        None,
+        {"source_type": {"$eq": "document"}},
+        {"source_type": {"$eq": "email"}},
+        {"source_type": {"$eq": "slack"}},
+    ]
+    assert "[DOC: Monetization_Policy.pdf#p2]" in res.citations
+    assert "[EMAIL: EM-0412]" in res.citations
+    assert "[SLACK: SL-0190]" in res.citations
+
+    # Embed failure is captured cleanly in source_errors without running Pinecone or leaking secrets.
+    secret = "cohere-secret-do-not-leak"
+
+    class _FailingCohereClient:
+        def embed(self, **kwargs: Any) -> SimpleNamespace:
+            raise ApiError(status_code=401, body={"error": secret}, headers={"Authorization": secret})
+
+    query_calls.clear()
+    failing_semantic = SemanticRetriever(
+        settings=settings,
+        embedding_provider=CohereEmbeddingProvider(client=_FailingCohereClient()),
+        vector_store=_FakeVectorStore(),  # type: ignore[arg-type]
+    )
+    failing_orch = InvestigationOrchestrator(
+        settings=settings,
+        sql_investigator=SQLiteReadOnlyInvestigator(settings=settings),
+        semantic_retriever=failing_semantic,
+        log_investigator=LogInvestigator(settings=settings),
+    )
+    failed_res = failing_orch.investigate("Why did CR-208 receive PAY-8801?")
+    assert "semantic" in failed_res.source_errors
+    assert secret not in failed_res.source_errors["semantic"]
+    assert query_calls == []
+
+
+def test_entity_boundary_matching_allows_sentence_punctuation_and_blocks_partials(
+    tmp_path: Path,
+) -> None:
+    from app.retrieval.orchestrator import _extract_entities, _has_meaningful_modality_coverage
+
+    # 1. Trailing sentence punctuation (period, comma, semicolon, colon, ')') matches exact entity.
+    for q, ev_text, st in (
+        ("Why was PAY-8801. approved?", "Exception approved for PAY-8801.", SourceType.EMAIL),
+        ("Inspect CR-208, details", "Approved status for CR-208, awaiting review.", SourceType.DOCUMENT),
+        ("Check PAY-8801; status", "Ref (PAY-8801): escalation.", SourceType.SLACK),
+        ("Trace IP 10.42.8.87.", "Login originated from 10.42.8.87.", SourceType.EMAIL),
+    ):
+        entities = _extract_entities(q)
+        hit = _make_hit(
+            f"{st.value}:match:c0",
+            source_type=st,
+            citation="[EMAIL: TEST]",
+            source_file="test.json",
+            content=ev_text,
+            score=0.45,  # Low score ensures match relies on exact entity check, not topical score.
+        )
+        assert _has_meaningful_modality_coverage(
+            [hit],
+            source_type=st,
+            question=q,
+            entities=entities,
+        )
+
+    # 2. Partial / extended / genuinely different identifiers must NOT match.
+    for q, ev_text in (
+        ("Check PAY-8801.", "Different payout PAY-88010 recorded."),
+        ("Check CR-208,", "Different creator CR-2080 recorded."),
+        ("Trace 10.42.8.87.", "Extended address 10.42.8.87.1 logged."),
+        ("Trace 10.42.8.8.", "Different host 10.42.8.87 logged."),
+        ("Check CR-208", "Unrelated creator CR-209 noted."),
+    ):
+        entities = _extract_entities(q)
+        hit = _make_hit(
+            "email:nomatch:c0",
+            source_type=SourceType.EMAIL,
+            citation="[EMAIL: NOMATCH]",
+            source_file="emails/emails.json",
+            content=ev_text,
+            score=0.45,
+        )
+        assert not _has_meaningful_modality_coverage(
+            [hit],
+            source_type=SourceType.EMAIL,
+            question=q,
+            entities=entities,
+        )
+
+    # 3. End-to-end orchestrator check: trailing punctuation avoids fallback while partial ID triggers fallback.
+    dataset_root = _create_sample_dataset(tmp_path / "mwi_dataset")
+    settings = _make_settings(dataset_root)
+
+    hit_doc = _make_hit(
+        "doc:Policy.pdf:p1:c0",
+        source_type=SourceType.DOCUMENT,
+        citation="[DOC: Policy.pdf#p1]",
+        source_file="documents/Policy.pdf",
+        content="Covered entity CR-208,",
+        score=0.45,
+    )
+    hit_email = _make_hit(
+        "email:EM-0412:c0",
+        source_type=SourceType.EMAIL,
+        citation="[EMAIL: EM-0412]",
+        source_file="emails/emails.json",
+        content="Exception approved for PAY-8801.",
+        score=0.45,
+    )
+    hit_slack_mismatch = _make_hit(
+        "slack:SL-0001:c0",
+        source_type=SourceType.SLACK,
+        citation="[SLACK: SL-0001]",
+        source_file="slack/messages.json",
+        content="Different item PAY-88010 only.",
+        score=0.45,
+    )
+    hit_slack_fallback = _make_hit(
+        "slack:SL-0190:c0",
+        source_type=SourceType.SLACK,
+        citation="[SLACK: SL-0190]",
+        source_file="slack/messages.json",
+        content="Slack thread for PAY-8801.",
+        score=0.88,
+    )
+
+    stub_semantic = _StubSemanticRetriever(
+        by_filter={
+            None: [hit_doc, hit_email, hit_slack_mismatch],
+            (SourceType.SLACK,): [hit_slack_fallback],
+        }
+    )
+    orchestrator = InvestigationOrchestrator(
+        settings=settings,
+        sql_investigator=SQLiteReadOnlyInvestigator(settings=settings),
+        semantic_retriever=stub_semantic,  # type: ignore[arg-type]
+        log_investigator=LogInvestigator(settings=settings),
+    )
+
+    res = orchestrator.investigate("Why did CR-208, receive PAY-8801.?")
+    assert [c["source_types"] for c in stub_semantic.calls] == [None, (SourceType.SLACK,)]
+    assert "[SLACK: SL-0190]" in res.citations
