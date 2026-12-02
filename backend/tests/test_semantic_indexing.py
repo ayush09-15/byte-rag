@@ -142,12 +142,14 @@ def _make_settings(
     *,
     dataset_dir: Path,
     google_api_key: str | None = "test-google-secret",
+    cohere_api_key: str | None = "test-cohere-secret",
     pinecone_api_key: str | None = "test-pinecone-secret",
 ) -> Settings:
     return Settings(
         _env_file=None,
         dataset_dir=dataset_dir,
         google_api_key=SecretStr(google_api_key) if google_api_key is not None else None,
+        cohere_api_key=SecretStr(cohere_api_key) if cohere_api_key is not None else None,
         pinecone_api_key=SecretStr(pinecone_api_key) if pinecone_api_key is not None else None,
         pinecone_index_name="byte-semantic-evidence",
         pinecone_namespace="mwi",
@@ -694,3 +696,210 @@ def test_strict_mode_blocks_pinecone_upsert_when_server_retry_delay_exceeds_max(
     assert failure.attempts == 1
     assert "raw-google-secret" not in failure.message
     assert "deferred" in failure.message.lower()
+
+
+def test_provider_selection_default_gemini_explicit_cohere_and_injection(
+    tmp_path: Path,
+    monkeypatch,
+) -> None:
+    dataset_root = _create_synthetic_dataset(tmp_path / "mwi_provider_select")
+
+    # 1. Default provider_name ("gemini") instantiates GeminiEmbeddingProvider and blocks Cohere.
+    fake_genai = _FakeGenAIClient()
+    gemini_pc = _FakePineconeClient()
+    monkeypatch.setattr(
+        indexing,
+        "GeminiEmbeddingProvider",
+        lambda *, settings: GeminiEmbeddingProvider(settings=settings, client=fake_genai),  # type: ignore[arg-type]
+    )
+    monkeypatch.setattr(
+        indexing,
+        "CohereEmbeddingProvider",
+        lambda *args, **kwargs: (_ for _ in ()).throw(AssertionError("Cohere must not be constructed")),
+    )
+    default_res = index_semantic_corpus(
+        settings=_make_settings(dataset_dir=dataset_root, cohere_api_key=None),
+        vector_store=PineconeVectorStore(
+            settings=_make_settings(dataset_dir=dataset_root),
+            client=gemini_pc,  # type: ignore[arg-type]
+        ),
+        inter_batch_delay_seconds=0.0,
+    )
+    assert default_res.provider_name == "gemini"
+    assert default_res.upsert_result is not None
+    assert default_res.upsert_result.upserted_count == 6
+
+    # 2. Explicit provider_name="cohere" instantiates CohereEmbeddingProvider with 1536 dims.
+    from cohere.types import EmbedByTypeResponseEmbeddings
+    from app.embeddings.cohere import CohereEmbeddingProvider
+
+    class _FakeCohereClient:
+        def __init__(self) -> None:
+            self.calls: list[dict[str, Any]] = []
+
+        def embed(self, *, model, texts, input_type, output_dimension, embedding_types):
+            self.calls.append(
+                {
+                    "model": model,
+                    "texts": list(texts),
+                    "input_type": input_type,
+                    "output_dimension": output_dimension,
+                }
+            )
+            vectors = [_deterministic_vector(t, output_dimension) for t in texts]
+            return SimpleNamespace(embeddings=EmbedByTypeResponseEmbeddings(float_=vectors))
+
+    fake_cohere = _FakeCohereClient()
+    cohere_pc = _FakePineconeClient()
+    monkeypatch.setattr(
+        indexing,
+        "CohereEmbeddingProvider",
+        lambda *, settings: CohereEmbeddingProvider(settings=settings, client=fake_cohere),  # type: ignore[arg-type]
+    )
+    monkeypatch.setattr(
+        indexing,
+        "GeminiEmbeddingProvider",
+        lambda *args, **kwargs: (_ for _ in ()).throw(AssertionError("Gemini must not be constructed")),
+    )
+    cohere_res = index_semantic_corpus(
+        settings=_make_settings(dataset_dir=dataset_root, google_api_key=None),
+        provider_name="cohere",
+        vector_store=PineconeVectorStore(
+            settings=_make_settings(dataset_dir=dataset_root),
+            client=cohere_pc,  # type: ignore[arg-type]
+        ),
+        inter_batch_delay_seconds=0.0,
+    )
+    assert cohere_res.provider_name == "cohere"
+    assert cohere_res.upsert_result is not None
+    assert cohere_res.upsert_result.upserted_count == 6
+    assert len(fake_cohere.calls) == 1
+    assert fake_cohere.calls[0]["model"] == "embed-v4.0"
+    assert fake_cohere.calls[0]["output_dimension"] == 1536
+    assert fake_cohere.calls[0]["input_type"] == "search_document"
+
+    # 3. Explicitly injected embedding_provider bypasses built-in provider instantiation.
+    injected_client = _FakeCohereClient()
+    injected_provider = CohereEmbeddingProvider(client=injected_client)
+    injected_pc = _FakePineconeClient()
+    injected_res = index_semantic_corpus(
+        settings=_make_settings(dataset_dir=dataset_root, google_api_key=None, cohere_api_key=None),
+        provider_name="cohere",
+        embedding_provider=injected_provider,
+        vector_store=PineconeVectorStore(
+            settings=_make_settings(dataset_dir=dataset_root),
+            client=injected_pc,  # type: ignore[arg-type]
+        ),
+        inter_batch_delay_seconds=0.0,
+    )
+    assert injected_res.upsert_result is not None
+    assert injected_res.upsert_result.upserted_count == 6
+    assert len(injected_client.calls) == 1
+
+
+def test_provider_selection_validation_errors_and_offline_cohere_dry_run(
+    tmp_path: Path,
+    monkeypatch,
+) -> None:
+    dataset_root = _create_synthetic_dataset(tmp_path / "mwi_provider_errors")
+    never_pc = _FakePineconeClient()
+    never_store = PineconeVectorStore(
+        settings=_make_settings(dataset_dir=dataset_root),
+        client=never_pc,  # type: ignore[arg-type]
+    )
+
+    # Unsupported provider raises SemanticIndexingError before Pinecone calls.
+    for bad_provider in ("openai", "", "   "):
+        with pytest.raises(SemanticIndexingError, match="Unsupported embedding provider"):
+            index_semantic_corpus(
+                settings=_make_settings(dataset_dir=dataset_root),
+                provider_name=bad_provider,
+                vector_store=never_store,
+            )
+    assert never_pc.has_index_calls == []
+
+    # Missing/blank COHERE_API_KEY fails before Pinecone calls.
+    for missing_key in (None, "", "   "):
+        with pytest.raises(SemanticIndexingError, match="COHERE_API_KEY"):
+            index_semantic_corpus(
+                settings=_make_settings(dataset_dir=dataset_root, cohere_api_key=missing_key),
+                provider_name="cohere",
+                vector_store=never_store,
+            )
+    assert never_pc.has_index_calls == []
+
+    # Dry-run with provider_name="cohere" avoids key checks, providers, and Pinecone.
+    def _forbid(*args, **kwargs):
+        raise AssertionError("No providers or stores allowed in dry-run")
+
+    monkeypatch.setattr(indexing, "GeminiEmbeddingProvider", _forbid)
+    monkeypatch.setattr(indexing, "CohereEmbeddingProvider", _forbid)
+    monkeypatch.setattr(indexing, "PineconeVectorStore", _forbid)
+
+    dry_res = index_semantic_corpus(
+        settings=_make_settings(
+            dataset_dir=dataset_root,
+            google_api_key=None,
+            cohere_api_key=None,
+            pinecone_api_key=None,
+        ),
+        provider_name="cohere",
+        dry_run=True,
+    )
+    assert dry_res.dry_run is True
+    assert dry_res.provider_name == "cohere"
+    assert dry_res.chunk_count == 6
+
+
+def test_cli_provider_default_explicit_cohere_and_report_output(
+    tmp_path: Path,
+    capsys,
+    monkeypatch,
+) -> None:
+    dataset_root = _create_synthetic_dataset(tmp_path / "mwi_cli_provider")
+    monkeypatch.delenv("GOOGLE_API_KEY", raising=False)
+    monkeypatch.delenv("COHERE_API_KEY", raising=False)
+    monkeypatch.delenv("PINECONE_API_KEY", raising=False)
+
+    # Default --provider is gemini.
+    assert ingest_semantic_corpus.main(["--dry-run", "--dataset-dir", str(dataset_root)]) == 0
+    default_out = capsys.readouterr().out
+    assert "Embedding provider: gemini" in default_out
+
+    # Explicit --provider cohere works offline in dry-run and appears in report.
+    assert (
+        ingest_semantic_corpus.main(
+            ["--dry-run", "--dataset-dir", str(dataset_root), "--provider", "cohere"]
+        )
+        == 0
+    )
+    cohere_out = capsys.readouterr().out
+    assert "Embedding provider: cohere" in cohere_out
+
+    # Forwards provider_name properly via CLI parser.
+    seen_kwargs: dict[str, Any] = {}
+
+    def _capture(**kwargs):
+        seen_kwargs.update(kwargs)
+        return SemanticIndexResult(
+            dataset_dir=dataset_root,
+            index_name="byte-semantic-evidence",
+            namespace="mwi",
+            dry_run=True,
+            evidence_count=1,
+            evidence_counts_by_source={"document": 1},
+            chunk_count=1,
+            chunk_counts_by_source={"document": 1},
+            provider_name=kwargs["provider_name"],
+        )
+
+    monkeypatch.setattr(ingest_semantic_corpus, "index_semantic_corpus", _capture)
+    assert ingest_semantic_corpus.main(["--dry-run"]) == 0
+    assert seen_kwargs["provider_name"] == "gemini"
+    assert ingest_semantic_corpus.main(["--dry-run", "--provider", "cohere"]) == 0
+    assert seen_kwargs["provider_name"] == "cohere"
+
+    # Invalid --provider fails argparse cleanly.
+    with pytest.raises(SystemExit) as sys_exc:
+        ingest_semantic_corpus.main(["--provider", "unknown"])
+    assert sys_exc.value.code != 0

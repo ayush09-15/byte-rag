@@ -7,7 +7,9 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from app.core.config import Settings, get_settings
-from app.embeddings.gemini import DEFAULT_EMBEDDING_DIMENSIONS, GeminiEmbeddingProvider
+from app.embeddings.base import DEFAULT_EMBEDDING_DIMENSIONS, EmbeddingProvider
+from app.embeddings.cohere import CohereEmbeddingProvider
+from app.embeddings.gemini import GeminiEmbeddingProvider
 from app.embeddings.pipeline import (
     DEFAULT_BACKOFF_MULTIPLIER,
     DEFAULT_EMBEDDING_BATCH_SIZE,
@@ -36,6 +38,8 @@ from app.vectorstore.pinecone_store import (
 
 REQUIRED_VECTOR_DIMENSION = DEFAULT_VECTOR_DIMENSION
 REQUIRED_SIMILARITY_METRIC = DEFAULT_SIMILARITY_METRIC
+DEFAULT_EMBEDDING_PROVIDER = "gemini"
+SUPPORTED_EMBEDDING_PROVIDERS: tuple[str, ...] = ("gemini", "cohere")
 
 
 class SemanticIndexingError(Exception):
@@ -65,13 +69,15 @@ class SemanticIndexResult:
     chunk_counts_by_source: dict[str, int]
     embedding_result: EmbeddingPipelineResult | None = None
     upsert_result: PineconeUpsertResult | None = None
+    provider_name: str = DEFAULT_EMBEDDING_PROVIDER
 
 
 def index_semantic_corpus(
     dataset_dir: Path | str | None = None,
     *,
     settings: Settings | None = None,
-    embedding_provider: GeminiEmbeddingProvider | None = None,
+    provider_name: str = DEFAULT_EMBEDDING_PROVIDER,
+    embedding_provider: EmbeddingProvider | None = None,
     vector_store: PineconeVectorStore | None = None,
     chunk_size: int = DEFAULT_CHUNK_SIZE,
     chunk_overlap: int = DEFAULT_CHUNK_OVERLAP,
@@ -112,6 +118,8 @@ def index_semantic_corpus(
             f"upsert_batch_size must be between 1 and {MAX_UPSERT_BATCH_SIZE}, got {upsert_batch_size!r}."
         )
 
+    normalized_provider = _normalize_provider_name(provider_name)
+
     resolved_settings = settings if settings is not None else get_settings()
     resolved_dataset_dir = _resolve_dataset_dir(dataset_dir, resolved_settings)
 
@@ -145,9 +153,14 @@ def index_semantic_corpus(
             chunk_counts_by_source=chunk_counts,
             embedding_result=None,
             upsert_result=None,
+            provider_name=normalized_provider,
         )
 
-    provider = _resolve_embedding_provider(resolved_settings, embedding_provider)
+    provider = _resolve_embedding_provider(
+        resolved_settings,
+        embedding_provider,
+        provider_name=normalized_provider,
+    )
     store = _resolve_and_verify_vector_store(resolved_settings, vector_store)
 
     embedding_result = embed_chunks_in_batches(
@@ -191,7 +204,23 @@ def index_semantic_corpus(
         chunk_counts_by_source=chunk_counts,
         embedding_result=embedding_result,
         upsert_result=upsert_result,
+        provider_name=normalized_provider,
     )
+
+
+def _normalize_provider_name(provider_name: object) -> str:
+    if not isinstance(provider_name, str) or not provider_name.strip():
+        raise SemanticIndexingError(
+            f"Unsupported embedding provider {provider_name!r}. "
+            f"Supported providers: {', '.join(SUPPORTED_EMBEDDING_PROVIDERS)}."
+        )
+    normalized = provider_name.strip().lower()
+    if normalized not in SUPPORTED_EMBEDDING_PROVIDERS:
+        raise SemanticIndexingError(
+            f"Unsupported embedding provider '{provider_name}'. "
+            f"Supported providers: {', '.join(SUPPORTED_EMBEDDING_PROVIDERS)}."
+        )
+    return normalized
 
 
 def _resolve_dataset_dir(dataset_dir: Path | str | None, settings: Settings) -> Path:
@@ -204,14 +233,25 @@ def _resolve_dataset_dir(dataset_dir: Path | str | None, settings: Settings) -> 
 
 def _resolve_embedding_provider(
     settings: Settings,
-    embedding_provider: GeminiEmbeddingProvider | None,
-) -> GeminiEmbeddingProvider:
-    if embedding_provider is None:
+    embedding_provider: EmbeddingProvider | None,
+    *,
+    provider_name: str = DEFAULT_EMBEDDING_PROVIDER,
+) -> EmbeddingProvider:
+    if embedding_provider is not None:
+        provider: EmbeddingProvider = embedding_provider
+    elif provider_name == "gemini":
         if settings.google_api_key is None or not settings.google_api_key.get_secret_value().strip():
             raise SemanticIndexingError("GOOGLE_API_KEY is not configured or is empty.")
         provider = GeminiEmbeddingProvider(settings=settings)
+    elif provider_name == "cohere":
+        if settings.cohere_api_key is None or not settings.cohere_api_key.get_secret_value().strip():
+            raise SemanticIndexingError("COHERE_API_KEY is not configured or is empty.")
+        provider = CohereEmbeddingProvider(settings=settings)
     else:
-        provider = embedding_provider
+        raise SemanticIndexingError(
+            f"Unsupported embedding provider '{provider_name}'. "
+            f"Supported providers: {', '.join(SUPPORTED_EMBEDDING_PROVIDERS)}."
+        )
 
     if getattr(provider, "dimensions", None) != DEFAULT_EMBEDDING_DIMENSIONS:
         raise SemanticIndexingError(

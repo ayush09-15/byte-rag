@@ -8,9 +8,8 @@ from dataclasses import dataclass
 
 from google.genai import errors
 
+from app.embeddings.base import EmbeddingError, EmbeddingProvider
 from app.embeddings.gemini import (
-    EmbeddingError,
-    GeminiEmbeddingProvider,
     _extract_retry_after_seconds,
 )
 from app.schemas.chunk import EvidenceChunk
@@ -71,7 +70,7 @@ class EmbeddingPipelineResult:
 
 def embed_chunks_in_batches(
     chunks: Sequence[EvidenceChunk],
-    provider: GeminiEmbeddingProvider,
+    provider: EmbeddingProvider,
     *,
     batch_size: int = DEFAULT_EMBEDDING_BATCH_SIZE,
     max_retries: int = DEFAULT_MAX_RETRIES,
@@ -165,7 +164,7 @@ def _process_single_batch(
     *,
     batch: list[EvidenceChunk],
     batch_index: int,
-    provider: GeminiEmbeddingProvider,
+    provider: EmbeddingProvider,
     expected_dimensions: int,
     max_retries: int,
     initial_backoff_seconds: float,
@@ -405,7 +404,7 @@ def _is_retryable_status_code(status_code: int | None) -> bool:
 
 def _validate_pipeline_params(
     *,
-    provider: GeminiEmbeddingProvider,
+    provider: EmbeddingProvider,
     batch_size: int,
     max_retries: int,
     initial_backoff_seconds: float,
