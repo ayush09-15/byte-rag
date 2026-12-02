@@ -85,7 +85,10 @@ class AnswerGenerator:
             raise AnswerGenerationError(
                 f"Expected InvestigationResult, got {type(result).__name__}."
             )
-        log_summaries = _format_log_summaries(result.log_results)
+        log_summaries = [
+            *_format_log_summaries(result.log_results),
+            *_format_csv_summaries(getattr(result, "csv_results", ())),
+        ]
         return self._generate_with_context(
             result.question,
             result.evidences,
@@ -210,6 +213,29 @@ def _format_log_summaries(log_results: Sequence[Any]) -> list[str]:
                 f"exposure_events={exposures}, anonymous_downloads={downloads}, "
                 f"remediation_events={remediations}, downloaded_objects=[{obj_text}], actor_ips=[{ip_text}]."
             )
+    return summaries
+
+
+def _format_csv_summaries(csv_results: Sequence[Any]) -> list[str]:
+    summaries: list[str] = []
+    for csv_res in csv_results:
+        query_name = getattr(csv_res, "query_name", None)
+        filename = getattr(csv_res, "filename", None)
+        total_matches = getattr(csv_res, "total_matches", None)
+        if not isinstance(query_name, str) or not isinstance(total_matches, int) or total_matches <= 0:
+            continue
+        total_amt = getattr(csv_res, "total_amount_inr", "0.00")
+        counts_by_key = getattr(csv_res, "counts_by_key", {}) or {}
+        top_counts = []
+        for field, mapping in counts_by_key.items():
+            if isinstance(mapping, Mapping) and mapping:
+                rendered = ", ".join(f"{k}={v}" for k, v in list(mapping.items())[:5])
+                top_counts.append(f"{field}:({rendered})")
+        counts_text = "; ".join(top_counts) or "none"
+        summaries.append(
+            f"{query_name} ({filename}): total_matches={total_matches}, "
+            f"total_amount_inr={total_amt}, breakdown=[{counts_text}]."
+        )
     return summaries
 
 

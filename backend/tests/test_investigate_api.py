@@ -448,3 +448,30 @@ def test_cached_service_dependency_and_no_live_init_on_app_import(
     second = get_investigation_service()
     assert isinstance(first, InvestigationService)
     assert first is second
+
+
+def test_csv_source_error_is_sanitized_cleanly() -> None:
+    secret_path = "/Users/private/secret/gifting_events.csv failed"
+    fake_service = _FakeInvestigationService(
+        result=_build_service_result(
+            question="Check gifting events",
+            status=AnswerStatus.PARTIAL,
+            conflicts_or_gaps=[f"Source 'csv' reported an error: {secret_path}"],
+            selected_sources=("csv", "semantic"),
+            source_outcomes=(
+                SourceOutcome(source="csv", operation="gifting_events", ok=False, evidence_count=0, error=secret_path),
+                SourceOutcome(source="semantic", operation="search", ok=True, evidence_count=1, error=None),
+            ),
+            source_errors={"csv": secret_path},
+        )
+    )
+    app.dependency_overrides[get_investigation_service] = lambda: fake_service
+
+    client = TestClient(app)
+    res = client.post("/api/v1/investigate", json={"question": "Check gifting events"})
+    assert res.status_code == 200
+    body = res.json()
+    assert body["source_errors"] == {"csv": "CSV retrieval failed."}
+    assert body["source_outcomes"][0]["error"] == "CSV retrieval failed."
+    assert body["conflicts_or_gaps"] == ["CSV retrieval failed."]
+    assert secret_path not in res.text

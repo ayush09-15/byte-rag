@@ -1116,3 +1116,98 @@ def test_entity_boundary_matching_allows_sentence_punctuation_and_blocks_partial
     res = orchestrator.investigate("Why did CR-208, receive PAY-8801.?")
     assert [c["source_types"] for c in stub_semantic.calls] == [None, (SourceType.SLACK,)]
     assert "[SLACK: SL-0190]" in res.citations
+
+
+def test_orchestrator_routes_csv_queries_and_preserves_csv_graceful_degradation(tmp_path: Path) -> None:
+    from app.retrieval import CsvEventInvestigator, CsvInvestigationError
+
+    dataset_root = _create_sample_dataset(tmp_path / "mwi_dataset")
+    logs_dir = dataset_root / "logs"
+    (logs_dir / "gifting_events.csv").write_text(
+        "\n".join(
+            [
+                "timestamp_utc,viewer_id,viewer_created_at,viewer_ip,creator_id,item_type,amount_inr",
+                "2026-07-03T14:51:57Z,VWR-8508,2026-07-02T02:50:12Z,49.37.214.169,CR-208,SUPER_CROWN,2000.00",
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    (logs_dir / "payment_gateway.csv").write_text(
+        "\n".join(
+            [
+                "timestamp_utc,txn_id,gateway_ref,event_type,amount_inr,status,error_code",
+                "2026-10-02T03:12:00Z,TXN-00009,PGW-0000009,AUTH_FAILED,1999.00,FAILED,INSUFFICIENT_FUNDS",
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    settings = _make_settings(dataset_root)
+
+    # 1. Gifting + TXN queries route through deterministic CSV investigator alongside SQL/semantic.
+    hit_doc = _make_hit(
+        "doc:Monetization_Policy.pdf:p1:c0",
+        source_type=SourceType.DOCUMENT,
+        citation="[DOC: Monetization_Policy.pdf#p1]",
+        source_file="documents/Monetization_Policy.pdf",
+        content="Super Crown gifting policy for CR-208.",
+        score=0.88,
+    )
+    hit_email = _make_hit(
+        "email:EM-0999:c0",
+        source_type=SourceType.EMAIL,
+        citation="[EMAIL: EM-0999]",
+        source_file="emails/emails.json",
+        content="Gifting transaction TXN-00009 alert for CR-208.",
+        score=0.88,
+    )
+    hit_slack = _make_hit(
+        "slack:SL-0999:c0",
+        source_type=SourceType.SLACK,
+        citation="[SLACK: SL-0999]",
+        source_file="slack/messages.json",
+        content="Checked CR-208 gifting TXN-00009.",
+        score=0.88,
+    )
+
+    orchestrator = InvestigationOrchestrator(
+        settings=settings,
+        sql_investigator=SQLiteReadOnlyInvestigator(settings=settings),
+        semantic_retriever=_StubSemanticRetriever(by_filter={None: [hit_doc, hit_email, hit_slack]}),  # type: ignore[arg-type]
+        log_investigator=LogInvestigator(settings=settings),
+        csv_investigator=CsvEventInvestigator(settings=settings),
+    )
+
+    csv_res = orchestrator.investigate("Inspect gifting events for CR-208 and payment gateway TXN-00009")
+    assert csv_res.route == "hybrid_fallback"
+    assert "csv" in csv_res.selected_sources
+    assert len(csv_res.csv_results) == 2
+    assert "[LOG: gifting_events.csv:2]" in csv_res.citations
+    assert "[LOG: payment_gateway.csv:2]" in csv_res.citations
+    assert csv_res.source_errors == {}
+
+    # 2. Pure Q1 payout question still stays on ("sql", "semantic") without extra CSV noise.
+    q1_res = orchestrator.investigate("Why did AetherStream (CR-208) receive payout PAY-8801 despite pending KYC?")
+    assert q1_res.route == "payout_kyc"
+    assert q1_res.selected_sources == ("sql", "semantic")
+    assert q1_res.csv_results == ()
+
+    # 3. Failing CSV retriever degrades gracefully into source_errors['csv'].
+    class _BrokenCsv:
+        def gifting_events(self, **kwargs):
+            raise CsvInvestigationError("gifting_events.csv missing")
+
+        def payment_gateway_events(self, **kwargs):
+            raise CsvInvestigationError("payment_gateway.csv missing")
+
+    broken_orch = InvestigationOrchestrator(
+        settings=settings,
+        sql_investigator=SQLiteReadOnlyInvestigator(settings=settings),
+        semantic_retriever=_StubSemanticRetriever(by_filter={None: [hit_doc, hit_email, hit_slack]}),  # type: ignore[arg-type]
+        log_investigator=LogInvestigator(settings=settings),
+        csv_investigator=_BrokenCsv(),  # type: ignore[arg-type]
+    )
+    err_res = broken_orch.investigate("Check VWR-8508 gifting")
+    assert "csv" in err_res.source_errors
+    assert "gifting_events.csv missing" in err_res.source_errors["csv"]

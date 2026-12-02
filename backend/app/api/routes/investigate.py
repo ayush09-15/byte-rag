@@ -20,6 +20,7 @@ _SAFE_SOURCE_ERROR_MESSAGES: dict[str, str] = {
     "sql": "SQL retrieval failed.",
     "semantic": "Semantic retrieval failed.",
     "log": "Log retrieval failed.",
+    "csv": "CSV retrieval failed.",
 }
 _DEFAULT_SAFE_SOURCE_ERROR_MESSAGE = "Retrieval source failed."
 _SOURCE_ERROR_GAP_RE = re.compile(r"^Source\s+'([^']+)'\s+reported an error:\s*.*$", re.DOTALL)
