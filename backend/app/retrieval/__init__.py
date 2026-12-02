@@ -10,6 +10,13 @@ from app.retrieval.log_search import (
     LogInvestigator,
     LogQueryResult,
 )
+from app.retrieval.orchestrator import (
+    DEFAULT_ORCHESTRATOR_SOURCE_TOP_K,
+    InvestigationError,
+    InvestigationOrchestrator,
+    InvestigationResult,
+    SourceOutcome,
+)
 from app.retrieval.semantic_search import (
     DEFAULT_SEMANTIC_TOP_K,
     MAX_SEMANTIC_TOP_K,
@@ -36,9 +43,13 @@ __all__ = [
     "CLOUD_ACL_AUDIT_FILENAME",
     "DEFAULT_DB_SUBPATH",
     "DEFAULT_LOG_LIMIT",
+    "DEFAULT_ORCHESTRATOR_SOURCE_TOP_K",
     "DEFAULT_SEMANTIC_TOP_K",
     "DEFAULT_SQL_LIMIT",
     "DEFAULT_SQL_TIMEOUT_SECONDS",
+    "InvestigationError",
+    "InvestigationOrchestrator",
+    "InvestigationResult",
     "LogInvestigationError",
     "LogInvestigator",
     "LogQueryResult",
@@ -54,4 +65,5 @@ __all__ = [
     "SemanticSearchError",
     "SemanticSearchHit",
     "SemanticSearchResult",
+    "SourceOutcome",
 ]
