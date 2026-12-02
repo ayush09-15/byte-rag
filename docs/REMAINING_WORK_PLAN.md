@@ -14,22 +14,22 @@ This document tracks all remaining development, validation, integration, and doc
 
 ---
 
-## Completed Baseline Summary (Merged on `main` as of `b35bf37`)
+## Completed Baseline Summary (Merged on `main` as of `2c164e4`)
 
-All core backend ingestion, vector store, retrieval, synthesis, and API layers up through **PR #26** (`feat/investigation-grounding`, `55a1d48`) are merged into `main`:
+All core backend ingestion, vector store, retrieval, synthesis, and API layers up through **PR #26** (`feat/investigation-grounding`, `55a1d48`) and **PR #27** (`docs/remaining-work-plan`, `2c164e4`) are merged into `main`:
 - Project foundation, config (`Settings`, `REPO_ROOT`, `DATASET_DIR`), health routes, and frontend foundation (`App.tsx` health check).
 - Dataset inventory and loaders: PDF/DOCX/MD/TXT, emails + attachments, Slack (`messages`, `channels`, `users`), plain-text/JSONL logs, and CSV event loader (`csv_events.py`).
 - Deterministic chunking, Gemini & Cohere embeddings, Pinecone adapter & full corpus indexing (`byte-semantic-evidence`, namespace `mwi`, 1,288 vectors, dim 1536).
 - Read-only SQLite investigator (`sqlite_store.py`), deterministic log investigator (`log_search.py`), semantic retriever (`semantic_search.py`), multi-source orchestrator (`orchestrator.py`), answer generator (`answer_generator.py`), Cohere chat provider, investigation service, and `POST /api/v1/investigate`.
 - Retrieval & grounding improvements (PR #26): target-aware SQL prioritization, semantic modality relevance + query vector reuse, citation-backed `conflicts_or_gaps`, deterministic final `answer` construction from validated claims, inline statement citation validation, and inference-only status downgrade (`ANSWERED` -> `PARTIAL`).
-- Verified backend test suite on `main`: **383 passed, 6 skipped**. Frontend `tsc -b --noEmit` passes.
+- Verified backend test suite on `main`: **383 passed, 6 skipped** (expanded to **385 passed, 6 skipped** on `feat/phase1-live-validation-fixes`). Frontend `tsc -b --noEmit` passes.
 
 ---
 
 ## Remaining Work Backlog
 
 ### Task 0 — Synchronize Baseline & Create Remaining Work Plan
-- **Status**: `PR opened` (on branch `docs/remaining-work-plan`)
+- **Status**: `Merged` (PR #27 merged at `2c164e4`)
 - **Priority**: `P0 - Highest`
 - **Dependencies**: PR #26 merged into `origin/main` (confirmed at `b35bf37`)
 - **Files involved**:
@@ -46,7 +46,7 @@ All core backend ingestion, vector store, retrieval, synthesis, and API layers u
 ### Phase 1 — Live Investigation Validation (`P0 - Highest`)
 
 #### Task 1.1 — Live Validation: Sample Question 1 (CR-208 / PAY-8801 KYC Exception)
-- **Status**: `Not started`
+- **Status**: `PR opened` (tested & verified on `feat/phase1-live-validation-fixes`)
 - **Priority**: `P0 - Highest`
 - **Dependencies**: Task 0 merged; local FastAPI server running; valid `.env` credentials (`PINECONE_API_KEY`, `COHERE_API_KEY`, `DATASET_DIR`)
 - **Files likely involved**:
@@ -60,7 +60,7 @@ All core backend ingestion, vector store, retrieval, synthesis, and API layers u
 - **Estimated effort**: Small–Medium (1–1.5 hrs)
 
 #### Task 1.2 — Live Validation: Sample Question 2 (Public S3 Bucket Exposure)
-- **Status**: `Not started`
+- **Status**: `PR opened` (tested & verified on `feat/phase1-live-validation-fixes`)
 - **Priority**: `P0 - Highest`
 - **Dependencies**: Task 1.1
 - **Files likely involved**:
@@ -72,8 +72,8 @@ All core backend ingestion, vector store, retrieval, synthesis, and API layers u
 - **Estimated effort**: Small–Medium (1–1.5 hrs)
 
 #### Task 1.3 — Targeted Retrieval or Grounding Fixes from Live Q1/Q2 Findings
-- **Status**: `Not started`
-- **Priority**: `P0 - Highest` (conditional on real gaps identified in Tasks 1.1–1.2)
+- **Status**: `PR opened` (`385 passed, 6 skipped` offline; live Q1 & Q2 re-verified on `feat/phase1-live-validation-fixes`)
+- **Priority**: `P0 - Highest`
 - **Dependencies**: Tasks 1.1 & 1.2
 - **Files likely involved**:
   - `backend/app/retrieval/orchestrator.py`
