@@ -1,7 +1,7 @@
 from functools import lru_cache
 from pathlib import Path
 
-from pydantic import Field
+from pydantic import Field, SecretStr
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 # backend/app/core/config.py -> parents[3] resolves to the repository root (byte-rag/)
@@ -20,6 +20,7 @@ class Settings(BaseSettings):
     backend_port: int = 8000
 
     dataset_dir: Path = Field(default=Path("../mwi_dataset"))
+    google_api_key: SecretStr | None = None
 
     model_config = SettingsConfigDict(
         env_file=REPO_ROOT / ".env",
