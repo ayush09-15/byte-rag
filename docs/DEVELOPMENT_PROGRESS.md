@@ -3,9 +3,9 @@
 ## Latest Baseline
 
 - **Repository**: `https://github.com/ayush09-15/byte-rag`
-- **Latest merged PR**: **PR #26** — *"Improve investigation retrieval and answer grounding"*
-- **Latest `main` commit**: `b35bf37` (merges `55a1d48` from `feat/investigation-grounding`)
-- **Active planning branch**: `docs/remaining-work-plan`
+- **Latest merged PR**: **PR #27** — *"Add remaining work plan and development progress tracker"*
+- **Latest `main` commit**: `2c164e4` (merges `f6a13e2` from `docs/remaining-work-plan`)
+- **Active branch**: `feat/phase1-live-validation-fixes`
 - **Pinecone index status**: `byte-semantic-evidence`, namespace `mwi`, dimension `1536`, expected vectors `1,288`
 
 ---
@@ -33,19 +33,20 @@
 
 ## Verification & Test Results
 
-- **Backend test suite on `main` (`b35bf37`)**: `383 passed, 6 skipped` (6 pre-existing external-dataset integration tests skipped unless explicitly enabled).
+- **Backend test suite (`feat/phase1-live-validation-fixes`)**: `385 passed, 6 skipped` (6 pre-existing external-dataset integration tests skipped unless explicitly enabled).
+- **Live Q1 & Q2 validation**: Completed and verified against `POST /api/v1/investigate` + `../mwi_dataset` (documented in `docs/LIVE_INVESTIGATION_VALIDATION.md`).
 - **Frontend baseline (`frontend/`)**: `npm --prefix frontend run typecheck` passes cleanly (`0` errors).
-- **Running services**: Backend FastAPI server is currently **not running** (`127.0.0.1:8000` unreachable).
+- **Note on local port `8000`**: An older user-started `uvicorn` process (`PID 58561`, started `00:45` without `--reload`) was still listening on port `8000`; live Phase 1 validation ran against a fresh updated instance on `127.0.0.1:8001` (later stopped). Restarting the port `8000` server is recommended once this PR merges.
 
 ---
 
 ## Current & Remaining Tasks
 
-- **Current task**: **Task 0** — Repository sync verification & Remaining Work Plan PR (`docs/remaining-work-plan`).
-- **Next task (after PR merge)**: **Phase 1 — Task 1.1 & Task 1.2**: Start FastAPI server locally and run live validation against `POST /api/v1/investigate` for Sample Question 1 (AetherStream `CR-208` / `PAY-8801` KYC exception) and Sample Question 2 (`s3://mwi-staging-webrtc-sdk-01` exposure), documenting results in `docs/LIVE_INVESTIGATION_VALIDATION.md`.
+- **Completed up to Task 0**: PR #27 (`docs/remaining-work-plan`) merged into `main`.
+- **Current task**: **Phase 1 (Tasks 1.1, 1.2, 1.3)** — Live investigation validation + targeted log diversity / `<log_aggregates>` / forensic detail prompt fixes (`PR opened` on `feat/phase1-live-validation-fixes`).
+- **Next task (after PR merge)**: **Phase 2 — Task 2.1**: Integrate deterministic CSV retrieval (`gifting_events.csv`, `payment_gateway.csv`) cleanly with `InvestigationOrchestrator` + offline regression tests.
 - **Remaining phases**:
-  - **Phase 1**: Live Q1 & Q2 validation + targeted retrieval/grounding fixes (if uncovered).
-  - **Phase 2**: CSV deterministic retrieval integration (`gifting_events.csv`, `payment_gateway.csv`), broader SQL/log coverage audit, and clickable citation metadata in `InvestigateResponse`.
+  - **Phase 2**: CSV retrieval integration (Task 2.1), broader SQL/log coverage audit (Task 2.2), and clickable citation evidence metadata in `InvestigateResponse` (Task 2.3).
   - **Phase 3**: React investigation chat workspace, structured answer breakdown, clickable citation inspector, and full UX state handling.
   - **Phase 4**: Frontend ↔ FastAPI end-to-end integration verification.
   - **Phase 5**: Documentation overhaul (`README.md`, `docs/architecture.md`, demo guide) and final release QA.
@@ -64,5 +65,6 @@
 
 ## Next Action
 
-1. Review and merge the `docs/remaining-work-plan` PR into `main`.
-2. Pull updated `main`, start the local backend server, and begin **Phase 1 (Task 1.1 & Task 1.2: Live Investigation Validation for Q1 and Q2)**.
+1. Review and merge the `feat/phase1-live-validation-fixes` PR into `main`.
+2. Restart any older local `uvicorn` instance running on port `8000` (started without `--reload` before PR #26/#28) once `main` is updated.
+3. Pull updated `main` and begin **Phase 2 — Task 2.1 (Deterministic CSV Event Retrieval Integration)**.

@@ -1444,3 +1444,165 @@ def test_inference_only_answered_status_downgrades_to_partial_while_preserving_e
         "Inferences: Urgent release discussion in #finance-ops may explain the exception. [SLACK: SL-0190]"
     )
     assert res_insufficient.citations == ["[SLACK: SL-0190]"]
+
+
+def test_s3_log_selection_preserves_distinct_exposed_files_and_remediation() -> None:
+    log_evidences: list[Evidence] = [
+        _ev(
+            "log:cloud_acl_audit.json:7108",
+            SourceType.LOG,
+            "[LOG: cloud_acl_audit.json:7108]",
+            "action=PUT_BUCKET_ACL resource=s3://mwi-staging-webrtc-sdk-01 ACL changed to public-read",
+            "logs/cloud_acl_audit.json",
+            metadata={"action": "PUT_BUCKET_ACL", "resource": "s3://mwi-staging-webrtc-sdk-01"},
+        )
+    ]
+    for i in range(1, 36):
+        line_no = 7200 + i
+        log_evidences.append(
+            _ev(
+                f"log:cloud_acl_audit.json:{line_no}",
+                SourceType.LOG,
+                f"[LOG: cloud_acl_audit.json:{line_no}]",
+                "action=GET_OBJECT Anonymous download of s3://mwi-staging-webrtc-sdk-01/webrtc_sdk_v3_internal.tar.gz",
+                "logs/cloud_acl_audit.json",
+                metadata={
+                    "action": "GET_OBJECT",
+                    "resource": "s3://mwi-staging-webrtc-sdk-01/webrtc_sdk_v3_internal.tar.gz",
+                },
+            )
+        )
+    log_evidences.extend(
+        [
+            _ev(
+                "log:cloud_acl_audit.json:7260",
+                SourceType.LOG,
+                "[LOG: cloud_acl_audit.json:7260]",
+                "action=GET_OBJECT Anonymous download of s3://mwi-staging-webrtc-sdk-01/payout_ledger_q3_2026.csv",
+                "logs/cloud_acl_audit.json",
+                metadata={
+                    "action": "GET_OBJECT",
+                    "resource": "s3://mwi-staging-webrtc-sdk-01/payout_ledger_q3_2026.csv",
+                },
+            ),
+            _ev(
+                "log:cloud_acl_audit.json:7275",
+                SourceType.LOG,
+                "[LOG: cloud_acl_audit.json:7275]",
+                "action=PUT_BUCKET_ACL ACL restored to private on s3://mwi-staging-webrtc-sdk-01",
+                "logs/cloud_acl_audit.json",
+                metadata={"action": "PUT_BUCKET_ACL", "resource": "s3://mwi-staging-webrtc-sdk-01"},
+            ),
+        ]
+    )
+    semantic_ev = _ev(
+        "doc:Cloud_Configuration_Standard.pdf:p2:c0",
+        SourceType.DOCUMENT,
+        "[DOC: Cloud_Configuration_Standard.pdf#p2]",
+        "Buckets must enforce Block Public Access.",
+        "documents/Cloud_Configuration_Standard.pdf",
+    )
+
+    provider = _FakeChatProvider(
+        response=json.dumps(
+            {
+                "status": "answered",
+                "answer": "Summary.",
+                "supported_facts": [
+                    {
+                        "statement": "Exposed SDK archive and payout ledger before private restoration.",
+                        "citations": [
+                            "[LOG: cloud_acl_audit.json:7108]",
+                            "[LOG: cloud_acl_audit.json:7260]",
+                            "[LOG: cloud_acl_audit.json:7275]",
+                        ],
+                    }
+                ],
+                "inferences": [],
+                "conflicts_or_gaps": [],
+            }
+        )
+    )
+
+    AnswerGenerator(provider, max_evidences=10).generate(
+        "What happened with s3://mwi-staging-webrtc-sdk-01 and what was downloaded?",
+        [*log_evidences, semantic_ev],
+    )
+    prompt = provider.calls[0]["user_prompt"]
+    assert "[LOG: cloud_acl_audit.json:7108]" in prompt
+    assert "[LOG: cloud_acl_audit.json:7201]" in prompt
+    assert "[LOG: cloud_acl_audit.json:7260]" in prompt
+    assert "[LOG: cloud_acl_audit.json:7275]" in prompt
+    assert "[DOC: Cloud_Configuration_Standard.pdf#p2]" in prompt
+
+
+def test_generate_from_investigation_includes_log_aggregate_summary() -> None:
+    from app.retrieval import BucketExposureResult
+
+    ev_expose = _ev(
+        "log:cloud_acl_audit.json:7108",
+        SourceType.LOG,
+        "[LOG: cloud_acl_audit.json:7108]",
+        "ACL changed to public-read on s3://mwi-staging-webrtc-sdk-01",
+        "logs/cloud_acl_audit.json",
+    )
+    ev_get = _ev(
+        "log:cloud_acl_audit.json:7219",
+        SourceType.LOG,
+        "[LOG: cloud_acl_audit.json:7219]",
+        "Anonymous GET_OBJECT webrtc_sdk_v3_internal.tar.gz",
+        "logs/cloud_acl_audit.json",
+    )
+    log_result = BucketExposureResult(
+        query_name="public_bucket_exposure_summary",
+        target_bucket="s3://mwi-staging-webrtc-sdk-01",
+        exposure_events=({"action": "PUT_BUCKET_ACL"},),
+        remediation_events=({"action": "PUT_BUCKET_ACL"},),
+        anonymous_download_count=45,
+        total_matches=47,
+        counts_by_action={"GET_OBJECT": 45, "PUT_BUCKET_ACL": 2},
+        counts_by_bucket={"mwi-staging-webrtc-sdk-01": 47},
+        counts_by_resource={},
+        counts_by_object_key={"webrtc_sdk_v3_internal.tar.gz": 23, "payout_ledger_q3_2026.csv": 22},
+        counts_by_actor_ip={"198.51.100.77": 45},
+        records=(),
+        evidences=(ev_expose, ev_get),
+    )
+    inv_result = InvestigationResult(
+        question="What happened with s3://mwi-staging-webrtc-sdk-01?",
+        route="s3_exposure",
+        selected_sources=("log", "semantic"),
+        evidences=(ev_expose, ev_get),
+        citations=(ev_expose.citation, ev_get.citation),
+        sql_results=(),
+        semantic_results=(),
+        log_results=(log_result,),
+        source_outcomes=(SourceOutcome(source="log", operation="public_bucket_exposure_summary", ok=True, evidence_count=47),),
+        source_errors={},
+    )
+    provider = _FakeChatProvider(
+        response=json.dumps(
+            {
+                "status": "answered",
+                "answer": "Summary.",
+                "supported_facts": [
+                    {
+                        "statement": "45 anonymous GET_OBJECT requests downloaded exposed files.",
+                        "citations": ["[LOG: cloud_acl_audit.json:7219]"],
+                    }
+                ],
+                "inferences": [],
+                "conflicts_or_gaps": [],
+            }
+        )
+    )
+
+    res = AnswerGenerator(provider).generate_from_investigation(inv_result)
+    prompt = provider.calls[0]["user_prompt"]
+    assert "<log_aggregates>" in prompt
+    assert "anonymous_downloads=45" in prompt
+    assert "webrtc_sdk_v3_internal.tar.gz=23" in prompt
+    assert "payout_ledger_q3_2026.csv=22" in prompt
+    assert "never invent line ranges" in prompt
+    assert res.status == AnswerStatus.ANSWERED
+    assert res.citations == ["[LOG: cloud_acl_audit.json:7219]"]
