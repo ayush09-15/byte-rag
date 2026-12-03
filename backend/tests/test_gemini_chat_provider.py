@@ -239,6 +239,25 @@ def test_validation_guards_on_settings_init_and_generate_text() -> None:
         Settings(_env_file=None, gemini_chat_max_tokens=True)  # type: ignore[arg-type]
     with pytest.raises(ValidationError):
         Settings(_env_file=None, gemini_chat_temperature=-0.1)
+    with pytest.raises(ValidationError):
+        Settings(_env_file=None, gemini_max_evidences_in_prompt=0)
+    with pytest.raises(ValidationError):
+        Settings(_env_file=None, gemini_max_evidences_in_prompt=True)  # type: ignore[arg-type]
+    with pytest.raises(ValidationError):
+        Settings(_env_file=None, cohere_max_evidences_in_prompt=0)
+    with pytest.raises(ValidationError):
+        Settings(_env_file=None, cohere_max_evidences_in_prompt=False)  # type: ignore[arg-type]
+
+    assert Settings(_env_file=None, chat_provider="cohere").max_evidences_in_prompt == 30
+    assert Settings(_env_file=None, chat_provider=" GEMINI ").max_evidences_in_prompt == 160
+    assert (
+        Settings(
+            _env_file=None,
+            chat_provider="gemini",
+            gemini_max_evidences_in_prompt=95,
+        ).max_evidences_in_prompt
+        == 95
+    )
 
     settings = Settings(_env_file=None)
     fake = _FakeGeminiClient()

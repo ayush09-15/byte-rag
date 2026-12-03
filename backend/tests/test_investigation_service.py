@@ -510,3 +510,56 @@ def test_invalid_inputs_and_dependency_combinations_rejected() -> None:
     )
     with pytest.raises(InvestigationError, match="InvestigationResult"):
         bad_service.investigate("Valid question")
+
+
+def test_provider_aware_max_evidences_budget_prevents_gemini_truncation() -> None:
+    many_evidences = tuple(
+        _make_evidence(
+            f"log:cloud_acl_audit.json:{7000 + idx}",
+            SourceType.LOG,
+            f"[LOG: cloud_acl_audit.json:{7000 + idx}]",
+            f"Audit event {idx} on s3://mwi-staging-webrtc-sdk-01.",
+            "logs/cloud_acl_audit.json",
+        )
+        for idx in range(60)
+    )
+    investigation = _sample_investigation(
+        question="Which bucket was exposed?",
+        evidences=many_evidences,
+    )
+    grounded_json = json.dumps(
+        {
+            "status": "answered",
+            "answer": "Bucket s3://mwi-staging-webrtc-sdk-01 was exposed [LOG: cloud_acl_audit.json:7000].",
+            "supported_facts": [
+                {
+                    "statement": "Bucket s3://mwi-staging-webrtc-sdk-01 was exposed.",
+                    "citations": ["[LOG: cloud_acl_audit.json:7000]"],
+                }
+            ],
+            "inferences": [],
+            "conflicts_or_gaps": [],
+        }
+    )
+
+    gemini_provider = _FakeChatProvider(response=grounded_json)
+    gemini_service = InvestigationService(
+        settings=Settings(_env_file=None, chat_provider="gemini"),
+        orchestrator=_FakeOrchestrator(result=investigation),  # type: ignore[arg-type]
+        chat_provider=gemini_provider,
+    )
+    gemini_result = gemini_service.investigate("Which bucket was exposed?")
+    assert gemini_service._get_answer_generator().max_evidences == 160
+    assert gemini_result.answer.status == AnswerStatus.ANSWERED
+    assert gemini_result.answer.conflicts_or_gaps == []
+
+    cohere_provider = _FakeChatProvider(response=grounded_json)
+    cohere_service = InvestigationService(
+        settings=Settings(_env_file=None, chat_provider="cohere"),
+        orchestrator=_FakeOrchestrator(result=investigation),  # type: ignore[arg-type]
+        chat_provider=cohere_provider,
+    )
+    cohere_result = cohere_service.investigate("Which bucket was exposed?")
+    assert cohere_service._get_answer_generator().max_evidences == 30
+    assert cohere_result.answer.status == AnswerStatus.PARTIAL
+    assert any("30 additional retrieved evidence item(s)" in g for g in cohere_result.answer.conflicts_or_gaps)
