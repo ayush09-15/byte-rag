@@ -43,12 +43,34 @@ export function InvestigationCard({
     return map;
   }, [result.citation_details]);
 
+  const groupedCitations = useMemo(() => {
+    const groups: Array<{ label: string; citations: string[] }> = [
+      { label: "Policy & Financial Docs", citations: [] },
+      { label: "SQLite Database", citations: [] },
+      { label: "Audit Logs & CSVs", citations: [] },
+      { label: "Emails", citations: [] },
+      { label: "Slack Logs", citations: [] },
+      { label: "Other Sources", citations: [] },
+    ];
+    for (const cit of result.citations) {
+      if (cit.startsWith("[DOC:")) groups[0].citations.push(cit);
+      else if (cit.startsWith("[SQL:")) groups[1].citations.push(cit);
+      else if (cit.startsWith("[LOG:") || cit.startsWith("[CSV:")) groups[2].citations.push(cit);
+      else if (cit.startsWith("[EMAIL:")) groups[3].citations.push(cit);
+      else if (cit.startsWith("[SLACK:")) groups[4].citations.push(cit);
+      else groups[5].citations.push(cit);
+    }
+    return groups.filter((g) => g.citations.length > 0);
+  }, [result.citations]);
+
   const handleSelectCitation = (citation: string) => {
     onInspectCitation(citation, detailByCitation.get(citation) ?? null);
   };
 
   const badge = STATUS_BADGE[result.status];
   const sourceErrorEntries = Object.entries(result.source_errors);
+  const hasStructuredClaims =
+    result.supported_facts.length > 0 || result.inferences.length > 0;
 
   return (
     <div className="rounded-2xl border border-slate-800 bg-slate-900/75 p-5 shadow-lg space-y-5">
@@ -86,12 +108,70 @@ export function InvestigationCard({
       )}
 
       {/* 1. Final Answer */}
-      <section className="space-y-1.5">
+      <section className="space-y-2">
         <h3 className="text-xs font-semibold uppercase tracking-wider text-slate-400">
           1. Final Answer
         </h3>
-        <div className="rounded-xl border border-slate-800 bg-slate-950/60 p-4 text-sm leading-relaxed text-slate-100 whitespace-pre-wrap">
-          <CitationText text={result.answer} onSelectCitation={handleSelectCitation} />
+        <div className="rounded-xl border border-slate-800 bg-slate-950/60 p-4 text-sm leading-relaxed text-slate-100 space-y-3">
+          {hasStructuredClaims ? (
+            <>
+              {result.supported_facts.length > 0 && (
+                <ul className="space-y-2 list-disc pl-5">
+                  {result.supported_facts.map((fact, idx) => (
+                    <li key={idx} className="space-y-1">
+                      <span>
+                        <CitationText
+                          text={fact.statement}
+                          onSelectCitation={handleSelectCitation}
+                        />
+                      </span>{" "}
+                      <span className="inline-flex flex-wrap gap-1 align-middle">
+                        {fact.citations.map((cit) => (
+                          <CitationPill
+                            key={cit}
+                            citation={cit}
+                            onSelect={handleSelectCitation}
+                          />
+                        ))}
+                      </span>
+                    </li>
+                  ))}
+                </ul>
+              )}
+              {result.inferences.length > 0 && (
+                <div className="border-t border-slate-800/80 pt-2.5 space-y-1.5">
+                  <div className="text-xs font-semibold uppercase tracking-wider text-amber-300">
+                    Inferences
+                  </div>
+                  <ul className="space-y-1.5 list-disc pl-5 text-amber-100">
+                    {result.inferences.map((inf, idx) => (
+                      <li key={idx} className="space-y-1">
+                        <span>
+                          <CitationText
+                            text={inf.statement}
+                            onSelectCitation={handleSelectCitation}
+                          />
+                        </span>{" "}
+                        <span className="inline-flex flex-wrap gap-1 align-middle">
+                          {inf.citations.map((cit) => (
+                            <CitationPill
+                              key={cit}
+                              citation={cit}
+                              onSelect={handleSelectCitation}
+                            />
+                          ))}
+                        </span>
+                      </li>
+                    ))}
+                  </ul>
+                </div>
+              )}
+            </>
+          ) : (
+            <div className="whitespace-pre-wrap">
+              <CitationText text={result.answer} onSelectCitation={handleSelectCitation} />
+            </div>
+          )}
         </div>
       </section>
 
@@ -166,15 +246,31 @@ export function InvestigationCard({
         </section>
       )}
 
-      {/* 5. Citations */}
+      {/* 5. Supporting Evidence & Verified Citations */}
       <section className="space-y-2">
         <h3 className="text-xs font-semibold uppercase tracking-wider text-slate-400">
-          5. Verified Citations
+          5. Supporting Evidence &amp; Verified Citations
         </h3>
-        {result.citations.length > 0 ? (
-          <div className="flex flex-wrap gap-2">
-            {result.citations.map((cit) => (
-              <CitationPill key={cit} citation={cit} onSelect={handleSelectCitation} />
+        {groupedCitations.length > 0 ? (
+          <div className="rounded-xl border border-slate-800 bg-slate-950/45 p-3.5 space-y-2.5">
+            {groupedCitations.map((group) => (
+              <div
+                key={group.label}
+                className="flex flex-wrap items-center gap-2 text-xs"
+              >
+                <span className="min-w-[155px] font-medium text-slate-300">
+                  {group.label}:
+                </span>
+                <div className="flex flex-wrap gap-1.5">
+                  {group.citations.map((cit) => (
+                    <CitationPill
+                      key={cit}
+                      citation={cit}
+                      onSelect={handleSelectCitation}
+                    />
+                  ))}
+                </div>
+              </div>
             ))}
           </div>
         ) : (

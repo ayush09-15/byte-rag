@@ -1211,3 +1211,74 @@ def test_orchestrator_routes_csv_queries_and_preserves_csv_graceful_degradation(
     err_res = broken_orch.investigate("Check VWR-8508 gifting")
     assert "csv" in err_res.source_errors
     assert "gifting_events.csv missing" in err_res.source_errors["csv"]
+
+
+def test_unqualified_onboarding_question_focuses_sql_followups_on_unverified_payouts(tmp_path: Path) -> None:
+    dataset_root = _create_sample_dataset(tmp_path / "mwi_dataset")
+    db_path = dataset_root / "database" / "mwi_enterprise.db"
+    conn = sqlite3.connect(db_path)
+    try:
+        conn.execute(
+            "INSERT INTO creators VALUES ('CR-101', 'OrionBlade', 'Affiliate', 4173, 'VERIFIED', NULL, 60)"
+        )
+        conn.execute(
+            "INSERT INTO payouts VALUES ('PAY-8258', 'CR-101', 78000.0, 31200.0, 46800.0, 'PAID', 'EMP-040', '2026-10-05T10:00:00Z')"
+        )
+        conn.execute(
+            "INSERT INTO employees VALUES ('EMP-031', 'Arjun Sen', 'Senior Account Manager', 'Partnerships', 'arjun@mwi.in', 'EMP-001', '10.42.6.31')"
+        )
+        conn.execute(
+            "INSERT INTO employees VALUES ('EMP-055', 'Other User', 'Manager', 'Partnerships', 'other@mwi.in', NULL, '10.42.6.55')"
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+    tangential_email = _make_hit(
+        "email:EM-0025:c0",
+        source_type=SourceType.EMAIL,
+        citation="[EMAIL: EM-0025]",
+        source_file="emails/emails.json",
+        content="Routine Creator Onboarding Batch for CR-101 coordinated by EMP-055.",
+        score=0.91,
+    )
+    target_email = _make_hit(
+        "email:EM-0013:c0",
+        source_type=SourceType.EMAIL,
+        citation="[EMAIL: EM-0013]",
+        source_file="emails/emails.json",
+        content="Exception release requested by EMP-031 for CR-208 payout PAY-8801.",
+        score=0.89,
+    )
+    doc_hit = _make_hit(
+        "doc:Monetization_Policy.pdf:p2:c0",
+        source_type=SourceType.DOCUMENT,
+        citation="[DOC: Monetization_Policy.pdf#p2]",
+        source_file="documents/Monetization_Policy.pdf",
+        content="Mandatory VERIFIED KYC required before payouts.",
+    )
+    slack_hit = _make_hit(
+        "slack:SL-0197:c0",
+        source_type=SourceType.SLACK,
+        citation="[SLACK: SL-0197]",
+        source_file="slack/messages.json",
+        content="EMP-040 approved PAY-8801 for CR-208.",
+    )
+
+    orchestrator = InvestigationOrchestrator(
+        settings=_make_settings(dataset_root),
+        sql_investigator=SQLiteReadOnlyInvestigator(settings=_make_settings(dataset_root)),
+        semantic_retriever=_StubSemanticRetriever(by_filter={None: [tangential_email, target_email, doc_hit, slack_hit]}),  # type: ignore[arg-type]
+        log_investigator=LogInvestigator(settings=_make_settings(dataset_root)),
+    )
+
+    res = orchestrator.investigate(
+        "Which creator received a major Q3 payout despite failing mandatory onboarding requirements?"
+    )
+    ops = [o.operation for o in res.source_outcomes]
+    assert "creator_overview:CR-101" not in ops
+    assert "employee_profile:EMP-055" not in ops
+    assert "employee_profile:EMP-031" in ops
+    assert "[SQL: creators:CR-208]" in res.citations
+    assert "[SQL: payouts:PAY-8801]" in res.citations
+    assert res.citations.index("[SQL: payouts:PAY-8801]") < res.citations.index("[EMAIL: EM-0025]")
