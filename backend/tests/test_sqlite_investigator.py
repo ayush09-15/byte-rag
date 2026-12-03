@@ -66,6 +66,46 @@ CREATE TABLE fraud_overrides (
     reason TEXT NOT NULL,
     created_at TEXT NOT NULL
 );
+CREATE TABLE incidents (
+    incident_id TEXT PRIMARY KEY,
+    title TEXT NOT NULL,
+    severity TEXT NOT NULL,
+    detected_at TEXT NOT NULL,
+    notified_at TEXT,
+    owner_id TEXT NOT NULL REFERENCES employees(emp_id)
+);
+CREATE TABLE dmca_strikes (
+    strike_id TEXT PRIMARY KEY,
+    creator_id TEXT NOT NULL REFERENCES creators(creator_id),
+    claimant TEXT NOT NULL,
+    content_reference TEXT NOT NULL,
+    issued_at TEXT NOT NULL,
+    status TEXT NOT NULL
+);
+CREATE TABLE transactions (
+    txn_id TEXT PRIMARY KEY,
+    viewer_id TEXT NOT NULL,
+    creator_id TEXT NOT NULL REFERENCES creators(creator_id),
+    item_type TEXT NOT NULL,
+    amount_inr REAL NOT NULL,
+    status TEXT NOT NULL,
+    created_at TEXT NOT NULL
+);
+CREATE TABLE projects (
+    project_id TEXT PRIMARY KEY,
+    name TEXT NOT NULL,
+    lead_emp_id TEXT NOT NULL REFERENCES employees(emp_id),
+    department TEXT NOT NULL,
+    status TEXT NOT NULL,
+    target_date TEXT NOT NULL
+);
+CREATE TABLE role_permissions (
+    perm_id TEXT PRIMARY KEY,
+    emp_id TEXT NOT NULL REFERENCES employees(emp_id),
+    permission_scope TEXT NOT NULL,
+    granted_at TEXT NOT NULL,
+    revoked_at TEXT
+);
 """
 
 
@@ -168,6 +208,61 @@ def _create_seeded_db(db_path: Path) -> Path:
                 "2026-10-04T15:00:00Z",
             ),
         )
+        conn.execute(
+            "INSERT INTO incidents VALUES (?, ?, ?, ?, ?, ?)",
+            (
+                "INC-2026-019",
+                "Staging S3 Bucket Public ACL Exposure",
+                "SEV-1",
+                "2026-11-10T14:25:00Z",
+                "2026-11-10T16:50:00Z",
+                "EMP-054",
+            ),
+        )
+        conn.execute(
+            "INSERT INTO dmca_strikes VALUES (?, ?, ?, ?, ?, ?)",
+            (
+                "STR-001",
+                "CR-208",
+                "Meridian Music",
+                "VOD #123",
+                "2026-09-06T00:30:49Z",
+                "ACTIVE",
+            ),
+        )
+        conn.execute(
+            "INSERT INTO transactions VALUES (?, ?, ?, ?, ?, ?, ?)",
+            (
+                "TXN-00001",
+                "VWR-2938",
+                "CR-208",
+                "SUBSCRIPTION",
+                199.0,
+                "COMPLETED",
+                "2026-10-01T01:08:50Z",
+            ),
+        )
+        conn.execute(
+            "INSERT INTO projects VALUES (?, ?, ?, ?, ?, ?)",
+            (
+                "PRJ-01",
+                "WebRTC v3 Rollout",
+                "EMP-040",
+                "Engineering",
+                "ACTIVE",
+                "2026-11-30T00:00:00Z",
+            ),
+        )
+        conn.execute(
+            "INSERT INTO role_permissions VALUES (?, ?, ?, ?, ?)",
+            (
+                "PERM-0001",
+                "EMP-054",
+                "prod-sec-admin",
+                "2026-07-01T09:00:00Z",
+                None,
+            ),
+        )
         conn.commit()
     finally:
         conn.close()
@@ -268,7 +363,7 @@ def test_all_allowlisted_operations_and_nullable_relations(tmp_path: Path) -> No
     db_file = _create_seeded_db(tmp_path / "mwi.db")
     investigator = SQLiteReadOnlyInvestigator(db_path=db_file)
 
-    assert len(ALLOWED_SQL_OPERATIONS) == 6
+    assert len(ALLOWED_SQL_OPERATIONS) == 23
 
     # payout_detail with nullable approver and nullable agency (PAY-8700 / CR-301).
     detail = investigator.payout_detail("PAY-8700")
@@ -314,6 +409,59 @@ def test_all_allowlisted_operations_and_nullable_relations(tmp_path: Path) -> No
     assert emp.rows[0]["name"] == "Priya Sharma"
     assert [ev.evidence_id for ev in emp.evidences] == ["sql:employees:EMP-040"]
     assert emp.evidences[0].citation == "[SQL: employees:EMP-040]"
+
+
+def test_extended_sql_operations_cover_all_11_tables_and_ip_name_lookups(tmp_path: Path) -> None:
+    db_file = _create_seeded_db(tmp_path / "mwi.db")
+    investigator = SQLiteReadOnlyInvestigator(db_path=db_file)
+
+    assert investigator.has_table("incidents") is True
+    assert investigator.has_table("nonexistent_table") is False
+
+    by_ip = investigator.employee_by_ip("10.10.3.54")
+    assert [r["emp_id"] for r in by_ip.rows] == ["EMP-054"]
+    assert "workstation_ip=10.10.3.54" in by_ip.evidences[0].content
+
+    by_name = investigator.employee_by_name("priya")
+    assert [r["emp_id"] for r in by_name.rows] == ["EMP-040"]
+
+    by_handle = investigator.creator_by_handle("aetherstream")
+    assert [r["creator_id"] for r in by_handle.rows] == ["CR-208"]
+
+    ag = investigator.agency_detail("AG-01")
+    assert ag.evidences[0].citation == "[SQL: agencies:AG-01]"
+    assert len(investigator.agencies_list().rows) == 1
+
+    inc = investigator.incident_detail("INC-2026-019")
+    assert {ev.citation for ev in inc.evidences} == {
+        "[SQL: incidents:INC-2026-019]",
+        "[SQL: employees:EMP-054]",
+    }
+    assert len(investigator.incidents_list(severity="sev-1").rows) == 1
+
+    strike = investigator.dmca_strike_detail("STR-001")
+    assert "[SQL: dmca_strikes:STR-001]" in {ev.citation for ev in strike.evidences}
+    assert len(investigator.dmca_strikes_by_creator("CR-208").rows) == 1
+    assert len(investigator.dmca_strikes_list(status="active").rows) == 1
+
+    txn = investigator.transaction_detail("TXN-00001")
+    assert "[SQL: transactions:TXN-00001]" in {ev.citation for ev in txn.evidences}
+    assert len(investigator.transactions_by_creator("CR-208").rows) == 1
+    assert len(investigator.transactions_by_viewer("VWR-2938").rows) == 1
+
+    prj = investigator.project_detail("PRJ-01")
+    assert {ev.citation for ev in prj.evidences} == {
+        "[SQL: projects:PRJ-01]",
+        "[SQL: employees:EMP-040]",
+    }
+    assert len(investigator.projects_list().rows) == 1
+
+    perm = investigator.role_permission_detail("PERM-0001")
+    assert {ev.citation for ev in perm.evidences} == {
+        "[SQL: role_permissions:PERM-0001]",
+        "[SQL: employees:EMP-054]",
+    }
+    assert len(investigator.role_permissions_by_employee("EMP-054").rows) == 1
 
 
 def test_validation_injection_defense_limit_clamping_and_timeout(

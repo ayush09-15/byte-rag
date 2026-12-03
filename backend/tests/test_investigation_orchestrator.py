@@ -1282,3 +1282,123 @@ def test_unqualified_onboarding_question_focuses_sql_followups_on_unverified_pay
     assert "[SQL: creators:CR-208]" in res.citations
     assert "[SQL: payouts:PAY-8801]" in res.citations
     assert res.citations.index("[SQL: payouts:PAY-8801]") < res.citations.index("[EMAIL: EM-0025]")
+
+
+def test_incident_ip_second_hop_dmca_and_semantic_sql_discovery(tmp_path: Path) -> None:
+    dataset_root = _create_sample_dataset(tmp_path / "mwi_dataset")
+    db_path = dataset_root / "database" / "mwi_enterprise.db"
+    conn = sqlite3.connect(db_path)
+    try:
+        conn.executescript(
+            """
+            CREATE TABLE incidents (
+                incident_id TEXT PRIMARY KEY,
+                title TEXT NOT NULL,
+                severity TEXT NOT NULL,
+                detected_at TEXT NOT NULL,
+                notified_at TEXT,
+                owner_id TEXT NOT NULL
+            );
+            CREATE TABLE dmca_strikes (
+                strike_id TEXT PRIMARY KEY,
+                creator_id TEXT NOT NULL,
+                claimant TEXT NOT NULL,
+                content_reference TEXT NOT NULL,
+                issued_at TEXT NOT NULL,
+                status TEXT NOT NULL
+            );
+            CREATE TABLE role_permissions (
+                perm_id TEXT PRIMARY KEY,
+                emp_id TEXT NOT NULL,
+                permission_scope TEXT NOT NULL,
+                granted_at TEXT NOT NULL,
+                revoked_at TEXT
+            );
+            INSERT INTO employees VALUES (
+                'EMP-087', 'Vikram Rao', 'DevOps Engineer', 'Infrastructure',
+                'vikram@mwi.in', 'EMP-015', '10.42.8.87'
+            );
+            INSERT INTO incidents VALUES (
+                'INC-2026-019', 'Staging S3 Bucket Exposure', 'SEV-1',
+                '2026-11-10T14:25:00Z', '2026-11-10T16:50:00Z', 'EMP-015'
+            );
+            INSERT INTO dmca_strikes VALUES (
+                'STR-001', 'CR-208', 'Meridian Music', 'VOD #7613',
+                '2026-09-06T00:30:49Z', 'ACTIVE'
+            );
+            INSERT INTO role_permissions VALUES (
+                'PERM-0001', 'EMP-087', 'prod-sec-admin',
+                '2026-07-01T09:00:00Z', '2026-09-01T00:00:00Z'
+            );
+            """
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+    with (dataset_root / "logs" / "auth_access.log").open("w", encoding="utf-8") as handle:
+        handle.write(
+            "2026-11-10T14:15:00Z [AUTH] emp_id=EMP-087 ip=10.42.8.87 method=VPN_SSO status=SUCCESS\n"
+        )
+
+    settings = _make_settings(dataset_root)
+    doc_hit = _make_hit(
+        "doc:Incident_Report.pdf:p1:c0",
+        source_type=SourceType.DOCUMENT,
+        citation="[DOC: Incident_Report.pdf#p1]",
+        source_file="documents/Incident_Report.pdf",
+        content="INC-2026-019 involved s3://mwi-staging-webrtc-sdk-01.",
+    )
+    email_hit = _make_hit(
+        "email:EM-0049:c0",
+        source_type=SourceType.EMAIL,
+        citation="[EMAIL: EM-0049]",
+        source_file="emails/emails.json",
+        content="Customer notice sent at 16:50Z, missing the 2h SLA.",
+    )
+    slack_hit = _make_hit(
+        "slack:SL-0318:c0",
+        source_type=SourceType.SLACK,
+        citation="[SLACK: SL-0318]",
+        source_file="slack/messages.json",
+        content="EMP-015 remediated s3://mwi-staging-webrtc-sdk-01.",
+    )
+    orchestrator = InvestigationOrchestrator(
+        settings=settings,
+        sql_investigator=SQLiteReadOnlyInvestigator(settings=settings),
+        semantic_retriever=_StubSemanticRetriever(by_filter={None: [doc_hit, email_hit, slack_hit]}),  # type: ignore[arg-type]
+        log_investigator=LogInvestigator(settings=settings),
+    )
+
+    inc_res = orchestrator.investigate(
+        "In incident INC-2026-019, who made s3://mwi-staging-webrtc-sdk-01 public-read?"
+    )
+    assert inc_res.route == "hybrid_fallback"
+    assert "[SQL: incidents:INC-2026-019]" in inc_res.citations
+    assert "[SQL: employees:EMP-087]" in inc_res.citations
+    assert "[SQL: role_permissions:PERM-0001]" in inc_res.citations
+    assert "[LOG: auth_access.log:1]" in inc_res.citations
+
+    dmca_res = orchestrator.investigate("Which creators have DMCA strikes?")
+    assert "[SQL: dmca_strikes:STR-001]" in dmca_res.citations
+
+    # Pure semantic query whose hit discovers CR-208 lazily queries SQL follow-up.
+    lazy_sem_orchestrator = InvestigationOrchestrator(
+        settings=settings,
+        semantic_retriever=_StubSemanticRetriever(
+            by_filter={
+                None: [
+                    _make_hit(
+                        "email:EM-9999:c0",
+                        source_type=SourceType.EMAIL,
+                        citation="[EMAIL: EM-9999]",
+                        source_file="emails/emails.json",
+                        content="AetherStream is tracked as CR-208.",
+                    )
+                ]
+            }
+        ),  # type: ignore[arg-type]
+    )
+    lazy_res = lazy_sem_orchestrator.investigate("Tell me about AetherStream.")
+    assert "[SQL: creators:CR-208]" in lazy_res.citations
+    assert "[SQL: dmca_strikes:STR-001]" in lazy_res.citations
