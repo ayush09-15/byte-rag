@@ -120,7 +120,7 @@ All core backend ingestion, vector store, retrieval, synthesis, and API layers u
 - **Estimated effort**: Medium (2–3 hrs)
 
 #### Task 2.3 — Expose Retrieved Citation Metadata for Clickable UI Inspection
-- **Status**: `PR opened` (on branch `feat/citation-details-api`)
+- **Status**: `Verified` (merged in PR #30 at `198e9b1`)
 - **Priority**: `P1 - High`
 - **Dependencies**: Phase 1 complete (needed before clickable citations in Phase 3)
 - **Current finding**: `InvestigateResponse` (`backend/app/schemas/investigate.py`) currently returns `citations: list[str]` (identifiers only), whereas `InvestigationServiceResult.investigation.evidences` holds the full `Evidence` (`source_type`, `source_file`, `source_record_id`, `content`, `timestamp_utc`, `citation`).
@@ -139,7 +139,7 @@ All core backend ingestion, vector store, retrieval, synthesis, and API layers u
 ### Phase 3 — Frontend Investigation UI (`P1 - High`)
 
 #### Task 3.1 — Investigation Workspace, Question Flow & Structured Answer Display
-- **Status**: `Not started`
+- **Status**: `PR opened` (built & typechecked on branch `feat/frontend-investigation-ui`)
 - **Priority**: `P1 - High`
 - **Dependencies**: Task 2.3 (or cleanly layered after Phase 1)
 - **Current finding**: `frontend/src/App.tsx` currently contains only the Phase 1 backend health-check card.
@@ -155,7 +155,7 @@ All core backend ingestion, vector store, retrieval, synthesis, and API layers u
 - **Estimated effort**: Medium–Large (3–4 hrs)
 
 #### Task 3.2 — Interactive Clickable Citations Inspector
-- **Status**: `Not started`
+- **Status**: `PR opened` (built & typechecked on branch `feat/frontend-investigation-ui`)
 - **Priority**: `P1 - High`
 - **Dependencies**: Task 2.3 and Task 3.1
 - **Files likely involved**:
