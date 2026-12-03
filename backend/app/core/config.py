@@ -32,6 +32,10 @@ class Settings(BaseSettings):
     cohere_chat_timeout_seconds: float = 45.0
     cohere_chat_max_tokens: int = 2048
     cohere_chat_temperature: float = 0.0
+    gemini_chat_model: str = "gemini-2.5-flash"
+    gemini_chat_timeout_seconds: float = 45.0
+    gemini_chat_max_tokens: int = 2048
+    gemini_chat_temperature: float = 0.0
 
     model_config = SettingsConfigDict(
         env_file=REPO_ROOT / ".env",
@@ -39,7 +43,7 @@ class Settings(BaseSettings):
         extra="ignore",
     )
 
-    @field_validator("chat_provider", "cohere_chat_model")
+    @field_validator("chat_provider", "cohere_chat_model", "gemini_chat_model")
     @classmethod
     def _validate_non_blank_str(cls, value: str) -> str:
         cleaned = value.strip()
@@ -51,6 +55,9 @@ class Settings(BaseSettings):
         "cohere_chat_timeout_seconds",
         "cohere_chat_max_tokens",
         "cohere_chat_temperature",
+        "gemini_chat_timeout_seconds",
+        "gemini_chat_max_tokens",
+        "gemini_chat_temperature",
         mode="before",
     )
     @classmethod
@@ -59,25 +66,25 @@ class Settings(BaseSettings):
             raise ValueError("Numeric configuration setting must not be a boolean.")
         return value
 
-    @field_validator("cohere_chat_timeout_seconds")
+    @field_validator("cohere_chat_timeout_seconds", "gemini_chat_timeout_seconds")
     @classmethod
     def _validate_timeout_seconds(cls, value: float) -> float:
         if isinstance(value, bool) or not math.isfinite(value) or value <= 0:
-            raise ValueError("cohere_chat_timeout_seconds must be a finite number > 0.")
+            raise ValueError("Chat timeout_seconds must be a finite number > 0.")
         return float(value)
 
-    @field_validator("cohere_chat_max_tokens")
+    @field_validator("cohere_chat_max_tokens", "gemini_chat_max_tokens")
     @classmethod
     def _validate_max_tokens(cls, value: int) -> int:
         if isinstance(value, bool) or value <= 0:
-            raise ValueError("cohere_chat_max_tokens must be a positive integer.")
+            raise ValueError("Chat max_tokens must be a positive integer.")
         return int(value)
 
-    @field_validator("cohere_chat_temperature")
+    @field_validator("cohere_chat_temperature", "gemini_chat_temperature")
     @classmethod
     def _validate_temperature(cls, value: float) -> float:
         if isinstance(value, bool) or not math.isfinite(value) or value < 0:
-            raise ValueError("cohere_chat_temperature must be a finite number >= 0.")
+            raise ValueError("Chat temperature must be a finite number >= 0.")
         return float(value)
 
     @property
