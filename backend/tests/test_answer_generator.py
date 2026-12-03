@@ -1606,3 +1606,62 @@ def test_generate_from_investigation_includes_log_aggregate_summary() -> None:
     assert "never invent line ranges" in prompt
     assert res.status == AnswerStatus.ANSWERED
     assert res.citations == ["[LOG: cloud_acl_audit.json:7219]"]
+
+
+def test_unqualified_onboarding_question_keeps_pending_kyc_above_verified_sql_rows() -> None:
+    noisy_sql = [
+        _ev(
+            f"sql:payouts:PAY-80{i:02d}",
+            SourceType.SQL,
+            f"[SQL: payouts:PAY-80{i:02d}]",
+            f"Payout PAY-80{i:02d} for CR-101 (kyc_status=VERIFIED): status=PAID, gross=INR 100,000.00.",
+            "database/mwi_enterprise.db",
+        )
+        for i in range(1, 28)
+    ]
+    pending_cr = _ev(
+        "sql:creators:CR-208",
+        SourceType.SQL,
+        "[SQL: creators:CR-208]",
+        "Creator CR-208 (AetherStream): tier=Partner, kyc_status=PENDING, watch_hours_q3=48200.",
+        "database/mwi_enterprise.db",
+    )
+    target_pay = _ev(
+        "sql:payouts:PAY-8801",
+        SourceType.SQL,
+        "[SQL: payouts:PAY-8801]",
+        "Payout PAY-8801 for CR-208: status=PAID, gross=INR 600,000.00, net=INR 420,000.00.",
+        "database/mwi_enterprise.db",
+    )
+    email_ev = _ev(
+        "email:EM-0013:c0",
+        SourceType.EMAIL,
+        "[EMAIL: EM-0013]",
+        "Exception release for CR-208 pending KYC.",
+        "emails/emails.json",
+    )
+
+    provider = _FakeChatProvider(
+        response=json.dumps(
+            {
+                "status": "partial",
+                "answer": "Summary.",
+                "supported_facts": [
+                    {
+                        "statement": "CR-208 received PAY-8801 (net INR 420,000.00) while kyc_status=PENDING.",
+                        "citations": ["[SQL: creators:CR-208]", "[SQL: payouts:PAY-8801]"],
+                    }
+                ],
+                "inferences": [],
+                "conflicts_or_gaps": [],
+            }
+        )
+    )
+
+    AnswerGenerator(provider, max_evidences=10).generate(
+        "Which creator received a major Q3 payout despite failing mandatory onboarding requirements?",
+        [*noisy_sql, pending_cr, target_pay, email_ev],
+    )
+    prompt = provider.calls[0]["user_prompt"]
+    assert "[SQL: creators:CR-208]" in prompt
+    assert "[EMAIL: EM-0013]" in prompt

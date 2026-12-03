@@ -309,7 +309,11 @@ class InvestigationOrchestrator:
                 errors_by_source=errors_by_source,
             )
 
-        sql_results = [*targeted_sql_results, *broad_sql_results]
+        sql_results = (
+            [*targeted_sql_results, *broad_sql_results]
+            if entities.has_structured_entities
+            else [*broad_sql_results, *targeted_sql_results]
+        )
 
         evidence_by_id: dict[str, Evidence] = {}
         for sql_res in sql_results:
@@ -548,6 +552,7 @@ class InvestigationOrchestrator:
         discovered_creators, discovered_payouts, discovered_employees = _extract_discovered_sql_entities(
             entities=entities,
             targeted_sql_results=targeted_sql_results,
+            broad_sql_results=broad_sql_results,
             semantic_results=semantic_results,
             emitted_ids=emitted_ids,
         )
@@ -974,6 +979,7 @@ def _extract_discovered_sql_entities(
     *,
     entities: _ExtractedEntities,
     targeted_sql_results: list[SQLQueryResult],
+    broad_sql_results: list[SQLQueryResult] = (),  # type: ignore[assignment]
     semantic_results: list[SemanticSearchResult],
     emitted_ids: set[str],
 ) -> tuple[tuple[str, ...], tuple[str, ...], tuple[str, ...]]:
@@ -996,16 +1002,25 @@ def _extract_discovered_sql_entities(
         if f"sql:employees:{normalized}" not in emitted_ids and normalized not in discovered_employees:
             discovered_employees.append(normalized)
 
-    for sql_res in targeted_sql_results:
+    for sql_res in (*targeted_sql_results, *broad_sql_results):
         for row in sql_res.rows:
             for key in ("approver_manager_id", "analyst_manager_id", "manager_id", "channel_updated_by"):
                 val = row.get(key)
                 if isinstance(val, str) and _EMP_ID_RE.fullmatch(val.strip()):
                     _add_emp(val.strip())
 
+    focus_tokens: list[str] = [*entities.creator_ids, *entities.payout_ids, *entities.emp_ids]
+    if not focus_tokens:
+        for sql_res in broad_sql_results:
+            for row in sql_res.rows:
+                for key in ("creator_id", "payout_id"):
+                    val = row.get(key)
+                    if isinstance(val, str) and val.strip():
+                        focus_tokens.append(val.strip().upper())
+
     target_patterns = tuple(
         re.compile(rf"\b{re.escape(tok)}\b", re.IGNORECASE)
-        for tok in (*entities.creator_ids, *entities.payout_ids, *entities.emp_ids)
+        for tok in dict.fromkeys(focus_tokens)
     )
     for sem_res in semantic_results:
         for ev in sem_res.evidences:
