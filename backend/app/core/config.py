@@ -33,7 +33,7 @@ class Settings(BaseSettings):
     cohere_chat_max_tokens: int = 2048
     cohere_chat_temperature: float = 0.0
     cohere_max_evidences_in_prompt: int = 30
-    gemini_chat_model: str = "gemini-2.5-flash"
+    gemini_chat_model: str = "gemini-3.5-flash-lite"
     gemini_chat_timeout_seconds: float = 45.0
     gemini_chat_max_tokens: int = 2048
     gemini_chat_temperature: float = 0.0
