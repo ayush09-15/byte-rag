@@ -3,9 +3,9 @@
 ## Latest Baseline
 
 - **Repository**: `https://github.com/ayush09-15/byte-rag`
-- **Latest merged PR**: **PR #30** — *"Expose citation_details provenance on investigate response"*
-- **Latest `main` commit**: `198e9b1` (merges `7408cef` from `feat/citation-details-api`)
-- **Active branch**: `feat/frontend-investigation-ui`
+- **Latest merged PR**: **PR #31** — *"Add BYTE React investigation workspace and clickable citation inspector"*
+- **Latest `main` commit**: `9c11fe7` (merges `2c4c457` from `feat/frontend-investigation-ui`)
+- **Active branch**: `docs/final-docs-and-qa`
 - **Pinecone index status**: `byte-semantic-evidence`, namespace `mwi`, dimension `1536`, expected vectors `1,288`
 
 ---
@@ -13,51 +13,41 @@
 ## Completed Features
 
 - FastAPI + Pydantic v2 backend foundation, configuration loader (`REPO_ROOT` / `../mwi_dataset`), and health endpoints (`/health`, `/api/v1/health`).
-- React 19 + Vite 6 + TypeScript + Tailwind CSS v4 frontend foundation with Vite dev proxy.
-- Dataset profiling & schema validation across all 5 MWI modalities (`documents`, `emails` + attachments, `slack`, `logs`/CSVs, `database/mwi_enterprise.db`).
-- Deterministic ingestion & chunking pipeline with canonical `Evidence` schema and exact citation formatting.
-- Gemini & Cohere embedding providers and Pinecone vector store integration (`byte-semantic-evidence`, namespace `mwi`).
-- Read-only SQLite investigation engine (`SQLiteReadOnlyInvestigator`).
-- Deterministic log investigation engine (`LogInvestigator`).
-- Semantic retriever (`SemanticRetriever`) with single-query vector reuse (`embed_query` / `search_with_vector`).
-- Multi-source orchestrator (`InvestigationOrchestrator`) with target-aware SQL entity ordering/follow-up and quality-aware semantic modality coverage.
-- Cohere chat provider & provider factory (`create_chat_provider`).
-- Grounded `AnswerGenerator` with:
-  - Question-aware prompt evidence budgeting
-  - Citation-backed `conflicts_or_gaps` validation
-  - Deterministic final `answer` construction from validated claims (no raw prose bypass, no naive period splitting)
-  - Inline claim-statement citation verification & inference-only `ANSWERED` -> `PARTIAL` downgrade
-- End-to-end `InvestigationService` and FastAPI `POST /api/v1/investigate` endpoint with sanitized error responses.
+- Dataset profiling, ingestion & chunking across documents (`.pdf`, `.docx`, `.md`, `.txt`), emails + attachments, Slack, audit logs, and CSV event ledgers.
+- Gemini & Cohere embedding providers and Pinecone vector index (`byte-semantic-evidence`, namespace `mwi`).
+- Read-only SQLite investigator, deterministic audit log investigator, deterministic CSV event investigator (`gifting_events.csv`, `payment_gateway.csv`), semantic retriever with single-query vector reuse, and multi-source `InvestigationOrchestrator`.
+- Grounded `AnswerGenerator` with question-aware evidence selection, diverse `LOG` ordering, `<log_aggregates>` summary injection, citation-backed `conflicts_or_gaps`, deterministic final `answer` synthesis, inline statement validation, and inference-only `ANSWERED` -> `PARTIAL` downgrade.
+- End-to-end `InvestigationService` and `POST /api/v1/investigate` returning `citation_details` provenance and sanitized error messages.
+- React 19 + TypeScript + Tailwind v4 investigation workspace (`frontend/`) with 6-section structured answers, clickable inline & summary citations, `CitationModal` evidence inspector, example queries, and multi-turn conversation controls.
+- Full documentation suite (`README.md`, `docs/architecture.md`, `docs/evaluation.md`, `docs/DEMO_GUIDE.md`, `docs/LIVE_INVESTIGATION_VALIDATION.md`, updated `.env.example`).
 
 ---
 
 ## Verification & Test Results
 
-- **Backend test suite (`main` at `198e9b1`)**: `392 passed, 6 skipped`.
-- **Frontend (`feat/frontend-investigation-ui`)**: `npm --prefix frontend run typecheck` and `npm --prefix frontend run build` pass cleanly (`0` errors, Vite bundle built in `327ms`).
+- **Backend test suite**: `392 passed, 6 skipped` (offline deterministic suite; 6 external-dataset integration skips).
+- **Frontend checks**: `npm --prefix frontend run typecheck` and `npm --prefix frontend run build` pass cleanly.
+- **Phase 1 live API validation**: Both Q1 (`CR-208` / `PAY-8801`) and Q2 (`s3://mwi-staging-webrtc-sdk-01`) verified end-to-end against `../mwi_dataset` (`docs/LIVE_INVESTIGATION_VALIDATION.md`).
+- **Phase 4 live UI browser E2E**: Verified React (`127.0.0.1:5173`) <-> FastAPI (`VITE_DEV_PROXY_TARGET=http://127.0.0.1:8001`) end-to-end on Q1, including `API Online`, all 6 rendered sections, expanding 11 retrieval operations, inspecting `[SQL: creators:CR-208]` in `Evidence Source Inspector`, `Clear Conversation`, zero console errors, and zero failed HTTP responses.
 
 ---
 
 ## Current & Remaining Tasks
 
-- **Completed up to Task 2.3**: PR #30 (`feat/citation-details-api`) merged into `main` (`198e9b1`).
-- **Current task**: **Phase 3 (Tasks 3.1 & 3.2)**: React BYTE investigation chat workspace, 6-section answer display, clickable citation evidence modal (`CitationModal`), and full UX states (`PR opened` on `feat/frontend-investigation-ui`).
-- **Next task (after PR merge)**: **Phase 4 — Task 4.1**: Full-stack Vite ↔ FastAPI end-to-end integration verification (using updated port `8000` backend + live browser/UI check).
-- **Remaining phases**:
-  - **Phase 4**: Full-stack UI ↔ FastAPI integration verification (`Task 4.1`).
-  - **Phase 5**: Documentation overhaul (`README.md`, `docs/architecture.md`, demo guide) and final release QA (`Tasks 5.1 & 5.2`).
+- **Current task**: **Phases 4 & 5** (`PR opened` on `docs/final-docs-and-qa`).
+- **Optional post-hackathon backlog**: **Task 2.2** — Broader non-Q1/Q2 log/SQL correlation audit (e.g., `auth_access.log`, `moderation_audit.log`, `rtmp_ingest.log`, `incidents`).
 
 ---
 
 ## Known Limitations
 
-- **No semantic entailment verification**: Answer grounding checks exact retrieved citation allowlist membership and prevents unsupported raw prose bypass, without proving semantic entailment.
-- **Live UI browser E2E pending Phase 4**: Frontend compiles and builds cleanly, and will be verified live against FastAPI (`127.0.0.1:8000`) in Phase 4 after this PR merges.
-- **Docs behind code**: `README.md`, `docs/architecture.md`, and `docs/evaluation.md` still describe the initial foundation milestone.
+- **No semantic entailment check**: Citation validation checks exact retrieved-citation allowlist membership and prevents unsupported raw prose bypass, but does not prove semantic entailment between claim text and cited evidence.
+- **No automated frontend unit/Vitest suite**: Frontend is verified via strict TypeScript (`tsc -b --noEmit`), Vite production build (`vite build`), and live browser E2E testing.
+- **Stale port `8000` background process reminder**: Restart any older `uvicorn` server on port `8000` launched without `--reload` before demoing so port `8000` serves the merged `main` code.
 
 ---
 
 ## Next Action
 
-1. Review and merge the `feat/frontend-investigation-ui` PR into `main`.
-2. Pull updated `main` and begin **Phase 4 — Full-Stack Frontend/Backend Integration Verification**.
+1. Review and merge the `docs/final-docs-and-qa` PR into `main`.
+2. Restart `uvicorn` on `127.0.0.1:8000` from updated `main`, launch Vite (`127.0.0.1:5173`), and follow [`docs/DEMO_GUIDE.md`](DEMO_GUIDE.md) for your RAG-Quest 2026 demo!

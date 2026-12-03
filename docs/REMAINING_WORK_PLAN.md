@@ -139,7 +139,7 @@ All core backend ingestion, vector store, retrieval, synthesis, and API layers u
 ### Phase 3 — Frontend Investigation UI (`P1 - High`)
 
 #### Task 3.1 — Investigation Workspace, Question Flow & Structured Answer Display
-- **Status**: `PR opened` (built & typechecked on branch `feat/frontend-investigation-ui`)
+- **Status**: `Verified` (merged in PR #31 at `9c11fe7`, verified live in browser E2E)
 - **Priority**: `P1 - High`
 - **Dependencies**: Task 2.3 (or cleanly layered after Phase 1)
 - **Current finding**: `frontend/src/App.tsx` currently contains only the Phase 1 backend health-check card.
@@ -155,7 +155,7 @@ All core backend ingestion, vector store, retrieval, synthesis, and API layers u
 - **Estimated effort**: Medium–Large (3–4 hrs)
 
 #### Task 3.2 — Interactive Clickable Citations Inspector
-- **Status**: `PR opened` (built & typechecked on branch `feat/frontend-investigation-ui`)
+- **Status**: `Verified` (merged in PR #31 at `9c11fe7`, verified live in browser E2E)
 - **Priority**: `P1 - High`
 - **Dependencies**: Task 2.3 and Task 3.1
 - **Files likely involved**:
@@ -170,7 +170,7 @@ All core backend ingestion, vector store, retrieval, synthesis, and API layers u
 ### Phase 4 — Frontend / Backend Integration (`P2 - Medium`)
 
 #### Task 4.1 — Full-Stack Integration & Multi-Turn UX Verification
-- **Status**: `Not started`
+- **Status**: `PR opened` (verified live UI <-> FastAPI flow + `CitationModal` + `Clear Conversation` on `docs/final-docs-and-qa`)
 - **Priority**: `P2 - Medium`
 - **Dependencies**: Tasks 3.1 & 3.2
 - **Files likely involved**:
@@ -187,7 +187,7 @@ All core backend ingestion, vector store, retrieval, synthesis, and API layers u
 ### Phase 5 — Final Quality, Documentation & Demo Preparation (`P2 - Medium`)
 
 #### Task 5.1 — Refresh Documentation, `.env.example`, Architecture Diagram & Demo Guide
-- **Status**: `Not started`
+- **Status**: `PR opened` (updated `README.md`, `.env.example`, `architecture.md`, `evaluation.md`, added `DEMO_GUIDE.md`)
 - **Priority**: `P2 - Medium`
 - **Dependencies**: Phase 4 complete
 - **Files likely involved**:
@@ -202,7 +202,7 @@ All core backend ingestion, vector store, retrieval, synthesis, and API layers u
 - **Estimated effort**: Medium (2 hrs)
 
 #### Task 5.2 — Final End-to-End Release Verification
-- **Status**: `Not started`
+- **Status**: `PR opened` (`392 passed, 6 skipped` backend, frontend typecheck & Vite build passing, live Q1 UI + Q1/Q2 API verified)
 - **Priority**: `P0 - Highest` (pre-demo gate)
 - **Dependencies**: All previous tasks merged
 - **Files likely involved**:
