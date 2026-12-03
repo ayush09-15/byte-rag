@@ -3,9 +3,9 @@
 ## Latest Baseline
 
 - **Repository**: `https://github.com/ayush09-15/byte-rag`
-- **Latest merged PR**: **PR #29** — *"Add deterministic CSV event retrieval and orchestrator routing"*
-- **Latest `main` commit**: `89f5c5e` (merges `cab9fff` from `feat/csv-retrieval`)
-- **Active branch**: `feat/citation-details-api`
+- **Latest merged PR**: **PR #30** — *"Expose citation_details provenance on investigate response"*
+- **Latest `main` commit**: `198e9b1` (merges `7408cef` from `feat/citation-details-api`)
+- **Active branch**: `feat/frontend-investigation-ui`
 - **Pinecone index status**: `byte-semantic-evidence`, namespace `mwi`, dimension `1536`, expected vectors `1,288`
 
 ---
@@ -33,34 +33,31 @@
 
 ## Verification & Test Results
 
-- **Backend test suite (`feat/citation-details-api`)**: `392 passed, 6 skipped` (adds `citation_details` API coverage without fabricating missing records).
-- **Live Q1 & Q2 validation**: Completed and verified in PR #28 (`docs/LIVE_INVESTIGATION_VALIDATION.md`).
-- **Frontend baseline (`frontend/`)**: `npm --prefix frontend run typecheck` passes cleanly (`0` errors).
+- **Backend test suite (`main` at `198e9b1`)**: `392 passed, 6 skipped`.
+- **Frontend (`feat/frontend-investigation-ui`)**: `npm --prefix frontend run typecheck` and `npm --prefix frontend run build` pass cleanly (`0` errors, Vite bundle built in `327ms`).
 
 ---
 
 ## Current & Remaining Tasks
 
-- **Completed up to Task 2.1**: PR #29 (`feat/csv-retrieval`) merged into `main` (`89f5c5e`).
-- **Current task**: **Phase 2 — Task 2.3**: Expose `citation_details` (`CitationDetailResponse`) on `InvestigateResponse` backed strictly by `InvestigationResult.evidences` (`PR opened` on `feat/citation-details-api`).
-- **Next task (after PR merge)**: **Phase 3 — Tasks 3.1 & 3.2**: Build the React investigation UI workspace, structured answer sections, clickable citation inspector, and full UX states.
+- **Completed up to Task 2.3**: PR #30 (`feat/citation-details-api`) merged into `main` (`198e9b1`).
+- **Current task**: **Phase 3 (Tasks 3.1 & 3.2)**: React BYTE investigation chat workspace, 6-section answer display, clickable citation evidence modal (`CitationModal`), and full UX states (`PR opened` on `feat/frontend-investigation-ui`).
+- **Next task (after PR merge)**: **Phase 4 — Task 4.1**: Full-stack Vite ↔ FastAPI end-to-end integration verification (using updated port `8000` backend + live browser/UI check).
 - **Remaining phases**:
-  - **Phase 2**: Optional broader non-Q1/Q2 log/SQL audit (`Task 2.2`).
-  - **Phase 3**: React investigation workspace & clickable citation inspector (`Tasks 3.1 & 3.2`).
-  - **Phase 4**: Frontend ↔ FastAPI end-to-end integration verification.
-  - **Phase 5**: Documentation overhaul (`README.md`, `docs/architecture.md`, demo guide) and final release QA.
+  - **Phase 4**: Full-stack UI ↔ FastAPI integration verification (`Task 4.1`).
+  - **Phase 5**: Documentation overhaul (`README.md`, `docs/architecture.md`, demo guide) and final release QA (`Tasks 5.1 & 5.2`).
 
 ---
 
 ## Known Limitations
 
 - **No semantic entailment verification**: Answer grounding checks exact retrieved citation allowlist membership and prevents unsupported raw prose bypass, without proving semantic entailment.
-- **Frontend UI is still foundation-only**: `frontend/src/App.tsx` renders backend health status only and is not yet connected to `POST /api/v1/investigate`.
+- **Live UI browser E2E pending Phase 4**: Frontend compiles and builds cleanly, and will be verified live against FastAPI (`127.0.0.1:8000`) in Phase 4 after this PR merges.
 - **Docs behind code**: `README.md`, `docs/architecture.md`, and `docs/evaluation.md` still describe the initial foundation milestone.
 
 ---
 
 ## Next Action
 
-1. Review and merge the `feat/citation-details-api` PR into `main`.
-2. Pull updated `main` and begin **Phase 3 (React Investigation UI & Clickable Citations)**.
+1. Review and merge the `feat/frontend-investigation-ui` PR into `main`.
+2. Pull updated `main` and begin **Phase 4 — Full-Stack Frontend/Backend Integration Verification**.
