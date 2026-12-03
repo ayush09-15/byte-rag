@@ -475,3 +475,78 @@ def test_csv_source_error_is_sanitized_cleanly() -> None:
     assert body["source_outcomes"][0]["error"] == "CSV retrieval failed."
     assert body["conflicts_or_gaps"] == ["CSV retrieval failed."]
     assert secret_path not in res.text
+
+
+def test_citation_details_populated_from_retrieved_evidences_without_fabricating_missing() -> None:
+    from datetime import datetime, timezone
+    from app.schemas.evidence import Evidence, SourceType
+
+    ev_sql = Evidence(
+        evidence_id="sql:creators:CR-208",
+        source_type=SourceType.SQL,
+        source_file="database/mwi_enterprise.db",
+        source_record_id="CR-208",
+        content="Creator CR-208 (AetherStream): kyc_status=PENDING.",
+        timestamp_utc=None,
+        citation="[SQL: creators:CR-208]",
+    )
+    ev_doc_1 = Evidence(
+        evidence_id="doc:Monetization_Policy.pdf:p2:c0",
+        source_type=SourceType.DOCUMENT,
+        source_file="documents/Monetization_Policy.pdf",
+        source_record_id="p2#c0",
+        content="Section A: Verified KYC is mandatory.",
+        timestamp_utc=datetime(2026, 7, 1, 0, 0, tzinfo=timezone.utc),
+        citation="[DOC: Monetization_Policy.pdf#p2]",
+    )
+    ev_doc_2 = Evidence(
+        evidence_id="doc:Monetization_Policy.pdf:p2:c1",
+        source_type=SourceType.DOCUMENT,
+        source_file="documents/Monetization_Policy.pdf",
+        source_record_id="p2#c1",
+        content="Section B: Exceptions require CFO sign-off.",
+        timestamp_utc=datetime(2026, 7, 1, 0, 0, tzinfo=timezone.utc),
+        citation="[DOC: Monetization_Policy.pdf#p2]",
+    )
+    ev_unused = Evidence(
+        evidence_id="email:EM-0099:c0",
+        source_type=SourceType.EMAIL,
+        source_file="emails/emails.json",
+        source_record_id="EM-0099",
+        content="Unreferenced email.",
+        citation="[EMAIL: EM-0099]",
+    )
+
+    service_res = _build_service_result()
+    custom_res = InvestigationServiceResult(
+        question=service_res.question,
+        answer=service_res.answer,  # cites CR-208, PAY-8801 (no evidence!), Policy.pdf#p2
+        investigation=InvestigationResult(
+            question=service_res.question,
+            route="payout_kyc",
+            selected_sources=("sql", "semantic"),
+            evidences=(ev_sql, ev_doc_1, ev_doc_2, ev_unused),
+            citations=tuple(service_res.answer.citations),
+            sql_results=(),
+            semantic_results=(),
+            log_results=(),
+            source_outcomes=service_res.investigation.source_outcomes,
+            source_errors={},
+        ),
+    )
+    fake_service = _FakeInvestigationService(result=custom_res)
+    app.dependency_overrides[get_investigation_service] = lambda: fake_service
+
+    client = TestClient(app)
+    res = client.post("/api/v1/investigate", json={"question": "Check CR-208"})
+    assert res.status_code == 200
+    details = res.json()["citation_details"]
+
+    # Missing PAY-8801 evidence must not be fabricated; unused EM-0099 excluded.
+    assert [d["citation"] for d in details] == ["[SQL: creators:CR-208]", "[DOC: Monetization_Policy.pdf#p2]"]
+    assert details[0]["source_type"] == "sql"
+    assert details[0]["source_file"] == "database/mwi_enterprise.db"
+    assert details[0]["source_record_id"] == "CR-208"
+    assert "AetherStream" in details[0]["content"]
+    assert details[1]["timestamp_utc"] == "2026-07-01T00:00:00Z"
+    assert "Section A:" in details[1]["content"] and "Section B:" in details[1]["content"]

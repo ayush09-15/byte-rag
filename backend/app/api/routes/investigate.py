@@ -7,7 +7,9 @@ from fastapi import APIRouter, Depends, HTTPException, status
 
 from app.generation import AnswerGenerationError, ChatProviderError
 from app.retrieval import InvestigationError
+from app.schemas.evidence import Evidence
 from app.schemas.investigate import (
+    CitationDetailResponse,
     InvestigateRequest,
     InvestigateResponse,
     SourceOutcomeResponse,
@@ -40,6 +42,39 @@ def _sanitize_conflicts_or_gaps(gaps: list[str] | tuple[str, ...]) -> list[str]:
         else:
             sanitized.append(gap)
     return list(dict.fromkeys(sanitized))
+
+
+def _build_citation_details(
+    citations: list[str],
+    evidences: tuple[Evidence, ...],
+) -> list[CitationDetailResponse]:
+    grouped: dict[str, list[Evidence]] = {}
+    for ev in evidences:
+        grouped.setdefault(ev.citation, []).append(ev)
+
+    details: list[CitationDetailResponse] = []
+    for citation in dict.fromkeys(citations):
+        matches = grouped.get(citation)
+        if not matches:
+            continue
+        primary = matches[0]
+        contents = list(dict.fromkeys(item.content for item in matches if item.content))
+        ts = (
+            primary.timestamp_utc.isoformat().replace("+00:00", "Z")
+            if primary.timestamp_utc is not None
+            else None
+        )
+        details.append(
+            CitationDetailResponse(
+                citation=citation,
+                source_type=primary.source_type,
+                source_file=primary.source_file,
+                source_record_id=primary.source_record_id,
+                content="\n\n---\n\n".join(contents) if contents else primary.content,
+                timestamp_utc=ts,
+            )
+        )
+    return details
 
 
 @lru_cache(maxsize=1)
@@ -83,6 +118,10 @@ def investigate_question(
         inferences=list(result.answer.inferences),
         conflicts_or_gaps=_sanitize_conflicts_or_gaps(result.answer.conflicts_or_gaps),
         citations=list(result.answer.citations),
+        citation_details=_build_citation_details(
+            result.answer.citations,
+            result.investigation.evidences,
+        ),
         route=result.investigation.route,
         selected_sources=list(result.investigation.selected_sources),
         source_outcomes=[

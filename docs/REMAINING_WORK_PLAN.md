@@ -92,7 +92,7 @@ All core backend ingestion, vector store, retrieval, synthesis, and API layers u
 ### Phase 2 — Retrieval Completeness & API Evidence Support (`P1 - High`)
 
 #### Task 2.1 — Deterministic CSV Event Retrieval Integration (`gifting_events.csv`, `payment_gateway.csv`)
-- **Status**: `PR opened` (`391 passed, 6 skipped` on branch `feat/csv-retrieval`)
+- **Status**: `Verified` (merged in PR #29 at `89f5c5e`)
 - **Priority**: `P1 - High`
 - **Dependencies**: Phase 1 complete
 - **Current finding**: `backend/app/ingestion/loaders/csv_events.py` loads and validates both CSVs (`SourceType.CSV`, `[LOG: <file>:<line>]`), but `LogInvestigator` currently rejects `.csv` files (`SUPPORTED_AUDIT_LOG_FILENAMES` excludes them) and `InvestigationOrchestrator` does not query CSV events.
@@ -120,7 +120,7 @@ All core backend ingestion, vector store, retrieval, synthesis, and API layers u
 - **Estimated effort**: Medium (2–3 hrs)
 
 #### Task 2.3 — Expose Retrieved Citation Metadata for Clickable UI Inspection
-- **Status**: `Not started`
+- **Status**: `PR opened` (on branch `feat/citation-details-api`)
 - **Priority**: `P1 - High`
 - **Dependencies**: Phase 1 complete (needed before clickable citations in Phase 3)
 - **Current finding**: `InvestigateResponse` (`backend/app/schemas/investigate.py`) currently returns `citations: list[str]` (identifiers only), whereas `InvestigationServiceResult.investigation.evidences` holds the full `Evidence` (`source_type`, `source_file`, `source_record_id`, `content`, `timestamp_utc`, `citation`).

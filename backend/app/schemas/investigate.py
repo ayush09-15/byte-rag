@@ -3,6 +3,7 @@ from __future__ import annotations
 from pydantic import BaseModel, Field, StrictInt, field_validator
 
 from app.generation import AnswerStatus, CitedClaim
+from app.schemas.evidence import SourceType
 
 
 class InvestigateRequest(BaseModel):
@@ -31,6 +32,17 @@ class SourceOutcomeResponse(BaseModel):
     error: str | None = None
 
 
+class CitationDetailResponse(BaseModel):
+    """Retrieved evidence provenance backing a returned citation identifier."""
+
+    citation: str
+    source_type: SourceType
+    source_file: str
+    source_record_id: str | None = None
+    content: str
+    timestamp_utc: str | None = None
+
+
 class InvestigateResponse(BaseModel):
     """Grounded investigation answer paired with retrieval routing and source metadata."""
 
@@ -41,6 +53,7 @@ class InvestigateResponse(BaseModel):
     inferences: list[CitedClaim]
     conflicts_or_gaps: list[str]
     citations: list[str]
+    citation_details: list[CitationDetailResponse] = Field(default_factory=list)
     route: str
     selected_sources: list[str]
     source_outcomes: list[SourceOutcomeResponse]
