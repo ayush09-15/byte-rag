@@ -7,7 +7,7 @@ Quick guide to running and demonstrating **BYTE** locally for RAG-Quest 2026.
 ## 1. Prerequisites
 
 - External dataset cloned at `../mwi_dataset` (sibling to `byte-rag/`).
-- Root `.env` configured from `.env.example` with valid `PINECONE_API_KEY` and `COHERE_API_KEY`.
+- Root `.env` configured from `.env.example` with valid `PINECONE_API_KEY`, `COHERE_API_KEY` (semantic query embeddings), and `GOOGLE_API_KEY` (recommended: set `CHAT_PROVIDER=gemini` for `gemini-3.5-flash-lite` answer synthesis and the `160`-evidence prompt budget).
 - Python 3.13 `.venv` installed (`pip install -e "./backend[dev]"`).
 - Node.js 24 (`/opt/homebrew/opt/node@24/bin`) with frontend dependencies installed (`npm --prefix frontend install`).
 
@@ -48,8 +48,8 @@ Submit:
 > `"What happened with the publicly exposed S3 bucket, what data was downloaded, and how was it remediated?"`
 
 **What to highlight:**
-- **Status**: `Partial Evidence` (honestly flags `28` repetitive `GET_OBJECT` rows omitted from prompt context).
-- **Timeline**: Bucket `s3://mwi-staging-webrtc-sdk-01` set `public-read` (`[LOG: cloud_acl_audit.json:7108]`), `45` objects downloaded by external IP `198.51.100.77` (`[SLACK: SL-0343]`, `[EMAIL: EM-0048]`) including `webrtc_sdk_v3_internal.tar.gz` and `payout_ledger_q3_2026.csv`, ACL restored private (`[LOG: cloud_acl_audit.json:7275]`), IP blocked at WAF, RTMP stream keys rotated, and conflict with `[DOC: Cloud_Configuration_Standard.pdf#p3]`.
+- **Status**: `Answered` under `CHAT_PROVIDER=gemini` (`160`-evidence prompt budget includes all retrieved S3 items without truncation; under `CHAT_PROVIDER=cohere`, the `30`-item budget intentionally switches status to `Partial Evidence` when repetitive rows are omitted).
+- **Findings**: Bucket `s3://mwi-staging-webrtc-sdk-01` set `public-read` (`[LOG: cloud_acl_audit.json:7108]`), `webrtc_sdk_v3_internal.tar.gz` and `payout_ledger_q3_2026.csv` exposed (`[EMAIL: EM-0041]`, `[EMAIL: EM-0048]`, `[SLACK: SL-0318]`, `[SLACK: SL-0343]`, `45` external `GET_OBJECT` events on lines `7219`–`7268`, remediated on line `7275`), violating Section 4.2 of `[DOC: Cloud_Configuration_Standard.pdf#p2]`.
 
 ### Demo 3 — CSV Event Retrieval + Multi-Turn UI Controls
 - Click **Show operations** under section **6. Retrieval & Source Status** to inspect per-source queries and hit counts.

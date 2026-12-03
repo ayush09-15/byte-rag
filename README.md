@@ -30,13 +30,13 @@ FastAPI Application (http://127.0.0.1:8000)
           │                    └── SemanticRetriever (Pinecone `byte-semantic-evidence` / ns `mwi`)
           │                           └── Cohere Embeddings (`embed-v4.0`, single-query vector reuse)
           ▼
-   AnswerGenerator (Cohere `command-a-03-2025` JSON synthesis + deterministic verification)
+   AnswerGenerator (Gemini `gemini-3.5-flash-lite` / Cohere `command-a-03-2025` JSON synthesis + deterministic verification)
           └── Validates citations in claims, inline tokens, conflicts/gaps; synthesizes answer
 ```
 
 ### Technology Stack
 - **Backend**: Python 3.13, FastAPI, Pydantic v2, SQLite (read-only URI mode), PyMuPDF, `python-docx`, `pytest`
-- **Embeddings & Chat LLM**: Cohere (`embed-v4.0` semantic search, `command-a-03-2025` JSON synthesis), Gemini embedding provider support
+- **Embeddings & Chat LLM**: Cohere (`embed-v4.0` semantic search + `command-a-03-2025` fallback chat), Google Gemini (`gemini-3.5-flash-lite` chat synthesis via `CHAT_PROVIDER=gemini` with `160`-evidence prompt budget + embedding provider support)
 - **Vector Store**: Pinecone (`byte-semantic-evidence`, namespace `mwi`, `1,288` vectors, dimension `1536`)
 - **Frontend**: React 19, Vite 6, TypeScript (strict), Tailwind CSS v4
 
@@ -70,7 +70,7 @@ The official MWI dataset lives **outside** this repository as a sibling director
 ## Local Setup & Running BYTE
 
 ### 1. Environment Configuration
-Copy `.env.example` to `.env` at the repository root and fill in your API keys (`PINECONE_API_KEY`, `COHERE_API_KEY`, plus `GOOGLE_API_KEY` if using Gemini embeddings):
+Copy `.env.example` to `.env` at the repository root and fill in your API keys (`PINECONE_API_KEY`, `COHERE_API_KEY`, plus `GOOGLE_API_KEY` when using Gemini chat or embeddings; set `CHAT_PROVIDER=gemini` to use Gemini `gemini-3.5-flash-lite` for answer synthesis while keeping Cohere query embeddings):
 
 ```bash
 cp .env.example .env
