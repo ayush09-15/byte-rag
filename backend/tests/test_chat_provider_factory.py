@@ -3,6 +3,7 @@ from __future__ import annotations
 from typing import Any
 
 import cohere
+from google import genai
 from pydantic import SecretStr
 import pytest
 
@@ -12,6 +13,7 @@ from app.generation import (
     ChatProvider,
     ChatProviderError,
     CohereChatProvider,
+    GeminiChatProvider,
     create_chat_provider,
 )
 from app.generation import factory as generation_factory
@@ -31,6 +33,23 @@ def _patch_cohere_client(monkeypatch: pytest.MonkeyPatch) -> list[dict[str, Any]
     return recorded
 
 
+def _patch_gemini_client(monkeypatch: pytest.MonkeyPatch) -> list[dict[str, Any]]:
+    recorded: list[dict[str, Any]] = []
+
+    class _RecordingModels:
+        def generate_content(self, **kwargs: Any) -> object:
+            raise AssertionError("Live SDK generate_content() must not be invoked in factory tests.")
+
+    class _RecordingGenaiClient:
+        def __init__(self, *, api_key: str, http_options: Any = None) -> None:
+            timeout_ms = getattr(http_options, "timeout", None)
+            recorded.append({"api_key": api_key, "timeout_ms": timeout_ms})
+            self.models = _RecordingModels()
+
+    monkeypatch.setattr(genai, "Client", _RecordingGenaiClient)
+    return recorded
+
+
 def test_supported_providers_constant_and_cohere_selection(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -43,7 +62,7 @@ def test_supported_providers_constant_and_cohere_selection(
 
     provider = create_chat_provider(settings)
 
-    assert SUPPORTED_CHAT_PROVIDERS == ("cohere",)
+    assert SUPPORTED_CHAT_PROVIDERS == ("cohere", "gemini")
     assert isinstance(provider, ChatProvider)
     assert isinstance(provider, CohereChatProvider)
     assert recorded == [{"api_key": "factory-cohere-key", "timeout": 45.0}]
@@ -93,7 +112,7 @@ def test_uses_get_settings_when_no_settings_supplied(
     assert recorded == [{"api_key": "resolved-via-get-settings", "timeout": 45.0}]
 
 
-@pytest.mark.parametrize("unsupported", ["openai", "gemini", "OPENAI", " anthropic "])
+@pytest.mark.parametrize("unsupported", ["openai", "bedrock", "OPENAI", " anthropic "])
 def test_unsupported_provider_raises_chat_provider_error(
     monkeypatch: pytest.MonkeyPatch,
     unsupported: str,
@@ -171,3 +190,64 @@ def test_propagates_cohere_configuration_settings(
     assert provider.max_tokens == 1024
     assert provider.temperature == 0.25
     assert recorded == [{"api_key": "custom-settings-key", "timeout": 18.5}]
+
+
+@pytest.mark.parametrize("raw_provider", ["gemini", " GEMINI ", "\tGeMiNi\n"])
+def test_gemini_selection_normalizes_whitespace_and_case(
+    monkeypatch: pytest.MonkeyPatch,
+    raw_provider: str,
+) -> None:
+    recorded = _patch_gemini_client(monkeypatch)
+    settings = Settings(
+        _env_file=None,
+        chat_provider=raw_provider,
+        google_api_key=SecretStr("factory-google-key"),
+    )
+
+    provider = create_chat_provider(settings)
+
+    assert isinstance(provider, ChatProvider)
+    assert isinstance(provider, GeminiChatProvider)
+    assert recorded == [{"api_key": "factory-google-key", "timeout_ms": 45000}]
+
+
+@pytest.mark.parametrize("bad_key", [None, SecretStr(""), SecretStr("   \n\t  ")])
+def test_missing_or_blank_google_api_key_raises_chat_provider_error(
+    monkeypatch: pytest.MonkeyPatch,
+    bad_key: SecretStr | None,
+) -> None:
+    recorded = _patch_gemini_client(monkeypatch)
+    settings = Settings(
+        _env_file=None,
+        chat_provider="gemini",
+        google_api_key=bad_key,
+    )
+
+    with pytest.raises(ChatProviderError, match="GOOGLE_API_KEY"):
+        create_chat_provider(settings)
+
+    assert recorded == []
+
+
+def test_propagates_gemini_configuration_settings(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    recorded = _patch_gemini_client(monkeypatch)
+    settings = Settings(
+        _env_file=None,
+        chat_provider="gemini",
+        google_api_key=SecretStr("custom-google-key"),
+        gemini_chat_model="gemini-2.5-pro",
+        gemini_chat_timeout_seconds=12.5,
+        gemini_chat_max_tokens=1536,
+        gemini_chat_temperature=0.35,
+    )
+
+    provider = create_chat_provider(settings)
+
+    assert isinstance(provider, GeminiChatProvider)
+    assert provider.model == "gemini-2.5-pro"
+    assert provider.timeout_seconds == 12.5
+    assert provider.max_tokens == 1536
+    assert provider.temperature == 0.35
+    assert recorded == [{"api_key": "custom-google-key", "timeout_ms": 12500}]

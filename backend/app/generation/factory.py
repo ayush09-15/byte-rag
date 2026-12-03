@@ -2,9 +2,10 @@ from __future__ import annotations
 
 from app.core.config import Settings, get_settings
 from app.generation.cohere_provider import CohereChatProvider
+from app.generation.gemini_provider import GeminiChatProvider
 from app.generation.provider import ChatProvider, ChatProviderError
 
-SUPPORTED_CHAT_PROVIDERS: tuple[str, ...] = ("cohere",)
+SUPPORTED_CHAT_PROVIDERS: tuple[str, ...] = ("cohere", "gemini")
 
 
 def create_chat_provider(settings: Settings | None = None) -> ChatProvider:
@@ -22,6 +23,8 @@ def create_chat_provider(settings: Settings | None = None) -> ChatProvider:
     provider_name = raw_provider.strip().lower()
     if provider_name == "cohere":
         return CohereChatProvider(settings=resolved_settings)
+    if provider_name == "gemini":
+        return GeminiChatProvider(settings=resolved_settings)
 
     supported = ", ".join(SUPPORTED_CHAT_PROVIDERS)
     raise ChatProviderError(
