@@ -61,7 +61,7 @@ def test_defaults_and_protocol_conformance() -> None:
     )
 
     assert isinstance(provider, ChatProvider)
-    assert provider.model == DEFAULT_GEMINI_CHAT_MODEL == "gemini-2.5-flash"
+    assert provider.model == DEFAULT_GEMINI_CHAT_MODEL == "gemini-3.5-flash-lite"
     assert provider.timeout_seconds == DEFAULT_GEMINI_CHAT_TIMEOUT_SECONDS == 45.0
     assert provider.max_tokens == DEFAULT_GEMINI_CHAT_MAX_TOKENS == 2048
     assert provider.temperature == DEFAULT_GEMINI_CHAT_TEMPERATURE == 0.0

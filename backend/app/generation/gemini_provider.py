@@ -8,7 +8,7 @@ import httpx
 from app.core.config import Settings, get_settings
 from app.generation.provider import ChatProviderError
 
-DEFAULT_GEMINI_CHAT_MODEL = "gemini-2.5-flash"
+DEFAULT_GEMINI_CHAT_MODEL = "gemini-3.5-flash-lite"
 DEFAULT_GEMINI_CHAT_TIMEOUT_SECONDS = 45.0
 DEFAULT_GEMINI_CHAT_MAX_TOKENS = 2048
 DEFAULT_GEMINI_CHAT_TEMPERATURE = 0.0
