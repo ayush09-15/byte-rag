@@ -30,8 +30,8 @@ InvestigationService (backend/app/services/investigation_service.py)
    │       └── SemanticRetriever (semantic_search.py) -> Cohere embed_query + Pinecone top-k + modality fallbacks
    │
    └──► AnswerGenerator (backend/app/generation/answer_generator.py)
-           ├── Question-aware prompt budgeting + diverse LOG selection + <log_aggregates>
-           ├── CohereChatProvider (`command-a-03-2025` JSON response)
+           ├── Provider-aware prompt budgeting (`160` for Gemini, `30` for Cohere) + diverse LOG selection + <log_aggregates>
+           ├── ChatProvider (`GeminiChatProvider` / `CohereChatProvider` JSON response)
            ├── Deterministic validation of claims, inline tokens, and conflicts_or_gaps
            └── Reconstructs final answer strictly from validated facts & separated inferences
    │

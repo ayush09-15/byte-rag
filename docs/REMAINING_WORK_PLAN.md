@@ -170,7 +170,7 @@ All core backend ingestion, vector store, retrieval, synthesis, and API layers u
 ### Phase 4 — Frontend / Backend Integration (`P2 - Medium`)
 
 #### Task 4.1 — Full-Stack Integration & Multi-Turn UX Verification
-- **Status**: `PR opened` (verified live UI <-> FastAPI flow + `CitationModal` + `Clear Conversation` on `docs/final-docs-and-qa`)
+- **Status**: `Verified` (merged in **PR #32** at `6b76842`; live UI <-> FastAPI flow, `CitationModal`, `Clear Conversation`, and Gemini Q1/Q2 `Answered` runs verified)
 - **Priority**: `P2 - Medium`
 - **Dependencies**: Tasks 3.1 & 3.2
 - **Files likely involved**:
@@ -187,7 +187,7 @@ All core backend ingestion, vector store, retrieval, synthesis, and API layers u
 ### Phase 5 — Final Quality, Documentation & Demo Preparation (`P2 - Medium`)
 
 #### Task 5.1 — Refresh Documentation, `.env.example`, Architecture Diagram & Demo Guide
-- **Status**: `PR opened` (updated `README.md`, `.env.example`, `architecture.md`, `evaluation.md`, added `DEMO_GUIDE.md`)
+- **Status**: `Verified` (merged in **PR #32** at `6b76842`; synced with Gemini provider & `160`-evidence budget on `docs/sync-gemini-and-final-status`)
 - **Priority**: `P2 - Medium`
 - **Dependencies**: Phase 4 complete
 - **Files likely involved**:
@@ -202,7 +202,7 @@ All core backend ingestion, vector store, retrieval, synthesis, and API layers u
 - **Estimated effort**: Medium (2 hrs)
 
 #### Task 5.2 — Final End-to-End Release Verification
-- **Status**: `PR opened` (`392 passed, 6 skipped` backend, frontend typecheck & Vite build passing, live Q1 UI + Q1/Q2 API verified)
+- **Status**: `Verified` (backend **`426 passed, 6 skipped`** on `main` `8e9bcd7`, frontend typecheck & Vite build passing, live Q1 & Q2 verified `Answered` under Gemini `gemini-3.5-flash-lite`)
 - **Priority**: `P0 - Highest` (pre-demo gate)
 - **Dependencies**: All previous tasks merged
 - **Files likely involved**:
@@ -214,3 +214,19 @@ All core backend ingestion, vector store, retrieval, synthesis, and API layers u
   - `git diff --check` passes cleanly; working tree contains no `.env` or stray probe script commits.
   - Live Q1 & Q2 E2E verification confirmed on updated `main`.
 - **Estimated effort**: Small (1 hr)
+
+---
+
+### Phase 6 — Gemini Answer Provider & Evidence Budget (`P0 - Post-Demo Hardening`)
+
+#### Task 6.1 — Add Configurable `GeminiChatProvider`, `160`-Evidence Budget & `gemini-3.5-flash-lite` Default
+- **Status**: `Verified` (merged in **PRs #33–#36**, latest `main` at `8e9bcd7`)
+- **Priority**: `P0 - Highest`
+- **Files involved**:
+  - `backend/app/core/config.py`, `.env.example`
+  - `backend/app/generation/gemini_provider.py`, `factory.py`, `__init__.py`
+  - `backend/app/services/investigation_service.py`
+  - `backend/tests/test_chat_provider_factory.py`, `test_gemini_chat_provider.py`, `test_investigation_service.py`
+- **Outcome**:
+  - `CHAT_PROVIDER=gemini` selects `GeminiChatProvider` (`gemini-3.5-flash-lite`) with `gemini_max_evidences_in_prompt=160` while keeping Cohere `embed-v4.0` semantic search and Cohere chat fallback (`cohere_max_evidences_in_prompt=30`) intact.
+  - Live Q1 (`payout_kyc`) and Q2 (`s3_exposure`) both achieved **`Answered`** status with zero truncation/filtered warnings.

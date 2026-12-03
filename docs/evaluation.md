@@ -1,6 +1,6 @@
 # Evaluation & Hallucination Resistance Results
 
-> Status: **Active & Verified** — Automated offline test suite (`392 passed, 6 skipped`), frontend build checks, and live Phase 1 & Phase 4 validations completed.
+> Status: **Active & Verified** — Automated offline test suite (`426 passed, 6 skipped`), frontend build checks, and live Phase 1, Phase 4, and Gemini UI validations completed.
 
 ## Objectives
 
@@ -26,7 +26,8 @@ BYTE operates across heterogeneous enterprise evidence (documents, SQLite, email
 
 5. **Live End-to-End Benchmark Validation**
    - Sample Question 1 (`CR-208` / `PAY-8801` KYC exception) and Sample Question 2 (`s3://mwi-staging-webrtc-sdk-01` exposure) were executed live against `POST /api/v1/investigate`, verified record-by-record against `../mwi_dataset`, and documented in [`docs/LIVE_INVESTIGATION_VALIDATION.md`](LIVE_INVESTIGATION_VALIDATION.md).
-   - Full-stack browser integration (React UI -> Vite proxy -> FastAPI `citation_details` modal & source status) verified live on Q1.
+   - Configurable `ChatProvider` selection (`GeminiChatProvider` using `gemini-3.5-flash-lite` with `160`-evidence prompt budget; `CohereChatProvider` using `command-a-03-2025` with `30`-evidence budget) verified in `test_chat_provider_factory.py`, `test_gemini_chat_provider.py`, `test_cohere_chat_provider.py`, and `test_investigation_service.py`.
+   - Full-stack browser integration (React UI -> Vite proxy -> FastAPI `citation_details` modal & source status) verified live on Q1 (`payout_kyc`) and Q2 (`s3_exposure`), both returning `Answered` cleanly under `CHAT_PROVIDER=gemini`.
 
 ## Known Evaluation Boundary
 
