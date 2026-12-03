@@ -110,6 +110,10 @@ _INCIDENT_ID_RE = re.compile(r"\bINC-\d{4}-\d+\b", re.IGNORECASE)
 _TXN_ID_RE = re.compile(r"\bTXN-\d+\b", re.IGNORECASE)
 _VIEWER_ID_RE = re.compile(r"\bVWR-\d+\b", re.IGNORECASE)
 _GATEWAY_REF_RE = re.compile(r"\bPGW-\d+\b", re.IGNORECASE)
+_STRIKE_ID_RE = re.compile(r"\bSTR-\d+\b", re.IGNORECASE)
+_PROJECT_ID_RE = re.compile(r"\bPRJ-\d+\b", re.IGNORECASE)
+_PERM_ID_RE = re.compile(r"\bPERM-\d+\b", re.IGNORECASE)
+_AGENCY_ID_RE = re.compile(r"\bAG-\d+\b", re.IGNORECASE)
 _IPV4_RE = re.compile(r"\b(?:(?:25[0-5]|2[0-4]\d|1?\d?\d)\.){3}(?:25[0-5]|2[0-4]\d|1?\d?\d)\b")
 _S3_BUCKET_RE = re.compile(r"\bs3://([a-z0-9][a-z0-9._-]{1,61}[a-z0-9])\b", re.IGNORECASE)
 _GIFTING_CSV_RE = re.compile(
@@ -119,6 +123,18 @@ _GIFTING_CSV_RE = re.compile(
 _GATEWAY_CSV_RE = re.compile(
     r"\b(?:payment[_ ]?gateway|gateway[_ ]?ref|chargebacks?|declined|error[_ ]?code|payment_gateway)\b",
     re.IGNORECASE,
+)
+_DMCA_SQL_RE = re.compile(r"\b(?:dmca|copyright|strikes?)\b", re.IGNORECASE)
+_INCIDENT_SQL_RE = re.compile(r"\b(?:incidents?|sev[- ]?[123]|sla)\b", re.IGNORECASE)
+_PROJECT_SQL_RE = re.compile(r"\bprojects?\b", re.IGNORECASE)
+_AGENCY_SQL_RE = re.compile(r"\bagenc(?:y|ies)\b", re.IGNORECASE)
+_PERMISSION_SQL_RE = re.compile(
+    r"\b(?:role[_ ]?permissions?|permissions?|rbac|prod-sec-admin)\b",
+    re.IGNORECASE,
+)
+_TRANSACTION_SQL_RE = re.compile(r"\btransactions?\b", re.IGNORECASE)
+_INTERNAL_ACTOR_IP_RE = re.compile(
+    r"^10\.\d{1,3}\.\d{1,3}\.\d{1,3}$"
 )
 
 
@@ -165,6 +181,10 @@ class _ExtractedEntities:
     txn_ids: tuple[str, ...] = ()
     viewer_ids: tuple[str, ...] = ()
     gateway_refs: tuple[str, ...] = ()
+    strike_ids: tuple[str, ...] = ()
+    project_ids: tuple[str, ...] = ()
+    perm_ids: tuple[str, ...] = ()
+    agency_ids: tuple[str, ...] = ()
 
     @property
     def has_structured_entities(self) -> bool:
@@ -178,6 +198,10 @@ class _ExtractedEntities:
             or self.txn_ids
             or self.viewer_ids
             or self.gateway_refs
+            or self.strike_ids
+            or self.project_ids
+            or self.perm_ids
+            or self.agency_ids
         )
 
 
@@ -253,9 +277,13 @@ class InvestigationOrchestrator:
         outcomes: list[SourceOutcome] = []
         errors_by_source: dict[str, list[str]] = {}
         sql_investigator: SQLiteReadOnlyInvestigator | None = None
+        sql_init_attempted = False
+        log_investigator: LogInvestigator | None = None
 
         if "sql" in selected_sources:
+            sql_init_attempted = True
             sql_investigator = self._run_sql_steps(
+                question=normalized_question,
                 run_payout=run_payout,
                 entities=entities,
                 limit=limit,
@@ -266,7 +294,7 @@ class InvestigationOrchestrator:
             )
 
         if "log" in selected_sources:
-            self._run_log_steps(
+            log_investigator = self._run_log_steps(
                 run_s3=run_s3,
                 entities=entities,
                 limit=limit,
@@ -297,17 +325,52 @@ class InvestigationOrchestrator:
             errors_by_source=errors_by_source,
         )
 
-        if sql_investigator is not None:
-            self._run_discovered_sql_followups(
-                sql=sql_investigator,
+        if route != "s3_exposure":
+            discovered_ips = _extract_discovered_internal_ips(
                 entities=entities,
-                limit=limit,
+                log_results=log_results,
+                semantic_results=semantic_results,
+            )
+            emitted_sql_ids = _collect_sql_evidence_ids(
+                [*targeted_sql_results, *broad_sql_results]
+            )
+            discovered_sql = _extract_discovered_sql_entities(
+                entities=entities,
                 targeted_sql_results=targeted_sql_results,
                 broad_sql_results=broad_sql_results,
                 semantic_results=semantic_results,
-                outcomes=outcomes,
-                errors_by_source=errors_by_source,
+                emitted_ids=emitted_sql_ids,
             )
+            has_discovered_sql = discovered_sql.any_found or bool(discovered_ips)
+            if sql_investigator is None and not sql_init_attempted and has_discovered_sql:
+                sql_init_attempted = True
+                try:
+                    sql_investigator = self._get_sql_investigator()
+                except SQLiteInvestigationError:
+                    sql_investigator = None
+
+            if discovered_ips:
+                self._run_ip_followups(
+                    discovered_ips=discovered_ips,
+                    sql=sql_investigator,
+                    logs=log_investigator,
+                    limit=limit,
+                    targeted_sql_results=targeted_sql_results,
+                    log_results=log_results,
+                    outcomes=outcomes,
+                    errors_by_source=errors_by_source,
+                )
+
+            if sql_investigator is not None and discovered_sql.any_found:
+                self._run_discovered_sql_followups(
+                    sql=sql_investigator,
+                    discovered=discovered_sql,
+                    limit=limit,
+                    targeted_sql_results=targeted_sql_results,
+                    emitted_ids=emitted_sql_ids,
+                    outcomes=outcomes,
+                    errors_by_source=errors_by_source,
+                )
 
         sql_results = (
             [*targeted_sql_results, *broad_sql_results]
@@ -422,6 +485,7 @@ class InvestigationOrchestrator:
     def _run_sql_steps(
         self,
         *,
+        question: str,
         run_payout: bool,
         entities: _ExtractedEntities,
         limit: int | None,
@@ -443,12 +507,7 @@ class InvestigationOrchestrator:
         # Remove successful init outcome so outcomes reflect actual executed operations.
         outcomes.pop()
 
-        queried_payouts: set[str] = set()
-        queried_creators: set[str] = set()
-        queried_employees: set[str] = set()
-
         for payout_id in entities.payout_ids:
-            queried_payouts.add(payout_id)
             res = self._execute_source_call(
                 source="sql",
                 operation=f"payout_detail:{payout_id}",
@@ -469,118 +528,13 @@ class InvestigationOrchestrator:
             )
         )
         all_target_creators = tuple(dict.fromkeys((*entities.creator_ids, *discovered_from_payouts)))
+        has_dmca_table = _safe_has_table(sql, "dmca_strikes")
+        has_perm_table = _safe_has_table(sql, "role_permissions")
 
         for creator_id in all_target_creators:
-            queried_creators.add(creator_id)
-            overview = self._execute_source_call(
-                source="sql",
-                operation=f"creator_overview:{creator_id}",
-                fn=lambda cid=creator_id: sql.creator_overview(cid),
-                expected_error_type=SQLiteInvestigationError,
-                outcomes=outcomes,
-                errors_by_source=errors_by_source,
-            )
-            if overview is not None:
-                targeted_sql_results.append(overview)
-
-            payouts = self._execute_source_call(
-                source="sql",
-                operation=f"creator_payouts:{creator_id}",
-                fn=lambda cid=creator_id: sql.creator_payouts(cid, limit=limit),
-                expected_error_type=SQLiteInvestigationError,
-                outcomes=outcomes,
-                errors_by_source=errors_by_source,
-            )
-            if payouts is not None:
-                targeted_sql_results.append(payouts)
-
-            overrides = self._execute_source_call(
-                source="sql",
-                operation=f"fraud_overrides_by_creator:{creator_id}",
-                fn=lambda cid=creator_id: sql.fraud_overrides_by_creator(cid, limit=limit),
-                expected_error_type=SQLiteInvestigationError,
-                outcomes=outcomes,
-                errors_by_source=errors_by_source,
-            )
-            if overrides is not None:
-                targeted_sql_results.append(overrides)
-
-        emitted_ids = _collect_sql_evidence_ids(targeted_sql_results)
-        for emp_id in entities.emp_ids:
-            if f"sql:employees:{emp_id}" in emitted_ids:
-                continue
-            queried_employees.add(emp_id)
-            emp = self._execute_source_call(
-                source="sql",
-                operation=f"employee_profile:{emp_id}",
-                fn=lambda eid=emp_id: sql.employee_profile(eid),
-                expected_error_type=SQLiteInvestigationError,
-                outcomes=outcomes,
-                errors_by_source=errors_by_source,
-            )
-            if emp is not None:
-                targeted_sql_results.append(emp)
-                emitted_ids.update(ev.evidence_id for ev in emp.evidences)
-
-        if run_payout:
-            res = self._execute_source_call(
-                source="sql",
-                operation="unverified_paid_payouts",
-                fn=lambda: sql.unverified_paid_payouts(limit=limit),
-                expected_error_type=SQLiteInvestigationError,
-                outcomes=outcomes,
-                errors_by_source=errors_by_source,
-            )
-            if res is not None:
-                broad_sql_results.append(res)
-
-        return sql
-
-    def _run_discovered_sql_followups(
-        self,
-        *,
-        sql: SQLiteReadOnlyInvestigator,
-        entities: _ExtractedEntities,
-        limit: int | None,
-        targeted_sql_results: list[SQLQueryResult],
-        broad_sql_results: list[SQLQueryResult],
-        semantic_results: list[SemanticSearchResult],
-        outcomes: list[SourceOutcome],
-        errors_by_source: dict[str, list[str]],
-    ) -> None:
-        emitted_ids = _collect_sql_evidence_ids([*targeted_sql_results, *broad_sql_results])
-        discovered_creators, discovered_payouts, discovered_employees = _extract_discovered_sql_entities(
-            entities=entities,
-            targeted_sql_results=targeted_sql_results,
-            broad_sql_results=broad_sql_results,
-            semantic_results=semantic_results,
-            emitted_ids=emitted_ids,
-        )
-
-        for payout_id in discovered_payouts[:5]:
-            if f"sql:payouts:{payout_id}" in emitted_ids:
-                continue
-            res = self._execute_source_call(
-                source="sql",
-                operation=f"payout_detail:{payout_id}",
-                fn=lambda pid=payout_id: sql.payout_detail(pid),
-                expected_error_type=SQLiteInvestigationError,
-                outcomes=outcomes,
-                errors_by_source=errors_by_source,
-            )
-            if res is not None:
-                targeted_sql_results.append(res)
-                emitted_ids.update(ev.evidence_id for ev in res.evidences)
-
-        for creator_id in discovered_creators[:5]:
-            if f"sql:creators:{creator_id}" in emitted_ids:
-                continue
             for op_name, fn in (
                 (f"creator_overview:{creator_id}", lambda cid=creator_id: sql.creator_overview(cid)),
-                (
-                    f"creator_payouts:{creator_id}",
-                    lambda cid=creator_id: sql.creator_payouts(cid, limit=limit),
-                ),
+                (f"creator_payouts:{creator_id}", lambda cid=creator_id: sql.creator_payouts(cid, limit=limit)),
                 (
                     f"fraud_overrides_by_creator:{creator_id}",
                     lambda cid=creator_id: sql.fraud_overrides_by_creator(cid, limit=limit),
@@ -596,22 +550,410 @@ class InvestigationOrchestrator:
                 )
                 if res is not None:
                     targeted_sql_results.append(res)
-                    emitted_ids.update(ev.evidence_id for ev in res.evidences)
 
-        for emp_id in discovered_employees[:5]:
-            if f"sql:employees:{emp_id}" in emitted_ids:
-                continue
-            emp = self._execute_source_call(
+            if has_dmca_table:
+                strikes = self._execute_source_call(
+                    source="sql",
+                    operation=f"dmca_strikes_by_creator:{creator_id}",
+                    fn=lambda cid=creator_id: sql.dmca_strikes_by_creator(cid, limit=limit),
+                    expected_error_type=SQLiteInvestigationError,
+                    outcomes=outcomes,
+                    errors_by_source=errors_by_source,
+                )
+                if strikes is not None:
+                    targeted_sql_results.append(strikes)
+
+        emitted_ids = _collect_sql_evidence_ids(targeted_sql_results)
+        for emp_id in entities.emp_ids:
+            if f"sql:employees:{emp_id}" not in emitted_ids:
+                emp = self._execute_source_call(
+                    source="sql",
+                    operation=f"employee_profile:{emp_id}",
+                    fn=lambda eid=emp_id: sql.employee_profile(eid),
+                    expected_error_type=SQLiteInvestigationError,
+                    outcomes=outcomes,
+                    errors_by_source=errors_by_source,
+                )
+                if emp is not None:
+                    targeted_sql_results.append(emp)
+                    emitted_ids.update(ev.evidence_id for ev in emp.evidences)
+            if has_perm_table:
+                perms = self._execute_source_call(
+                    source="sql",
+                    operation=f"role_permissions_by_employee:{emp_id}",
+                    fn=lambda eid=emp_id: sql.role_permissions_by_employee(eid, limit=limit),
+                    expected_error_type=SQLiteInvestigationError,
+                    outcomes=outcomes,
+                    errors_by_source=errors_by_source,
+                )
+                if perms is not None:
+                    targeted_sql_results.append(perms)
+                    emitted_ids.update(ev.evidence_id for ev in perms.evidences)
+
+        for ip_addr in entities.ip_addresses:
+            res = self._execute_source_call(
                 source="sql",
-                operation=f"employee_profile:{emp_id}",
-                fn=lambda eid=emp_id: sql.employee_profile(eid),
+                operation=f"employee_by_ip:{ip_addr}",
+                fn=lambda ip=ip_addr: sql.employee_by_ip(ip),
                 expected_error_type=SQLiteInvestigationError,
                 outcomes=outcomes,
                 errors_by_source=errors_by_source,
             )
-            if emp is not None:
-                targeted_sql_results.append(emp)
-                emitted_ids.update(ev.evidence_id for ev in emp.evidences)
+            if res is not None:
+                targeted_sql_results.append(res)
+
+        if entities.incident_ids and _safe_has_table(sql, "incidents"):
+            for inc_id in entities.incident_ids:
+                res = self._execute_source_call(
+                    source="sql",
+                    operation=f"incident_detail:{inc_id}",
+                    fn=lambda iid=inc_id: sql.incident_detail(iid),
+                    expected_error_type=SQLiteInvestigationError,
+                    outcomes=outcomes,
+                    errors_by_source=errors_by_source,
+                )
+                if res is not None:
+                    targeted_sql_results.append(res)
+
+        if entities.strike_ids and has_dmca_table:
+            for str_id in entities.strike_ids:
+                res = self._execute_source_call(
+                    source="sql",
+                    operation=f"dmca_strike_detail:{str_id}",
+                    fn=lambda sid=str_id: sql.dmca_strike_detail(sid),
+                    expected_error_type=SQLiteInvestigationError,
+                    outcomes=outcomes,
+                    errors_by_source=errors_by_source,
+                )
+                if res is not None:
+                    targeted_sql_results.append(res)
+
+        if (entities.txn_ids or entities.viewer_ids) and _safe_has_table(sql, "transactions"):
+            for txn_id in entities.txn_ids:
+                res = self._execute_source_call(
+                    source="sql",
+                    operation=f"transaction_detail:{txn_id}",
+                    fn=lambda tid=txn_id: sql.transaction_detail(tid),
+                    expected_error_type=SQLiteInvestigationError,
+                    outcomes=outcomes,
+                    errors_by_source=errors_by_source,
+                )
+                if res is not None:
+                    targeted_sql_results.append(res)
+            for viewer_id in entities.viewer_ids:
+                res = self._execute_source_call(
+                    source="sql",
+                    operation=f"transactions_by_viewer:{viewer_id}",
+                    fn=lambda vid=viewer_id: sql.transactions_by_viewer(vid, limit=limit),
+                    expected_error_type=SQLiteInvestigationError,
+                    outcomes=outcomes,
+                    errors_by_source=errors_by_source,
+                )
+                if res is not None:
+                    targeted_sql_results.append(res)
+
+        if entities.project_ids and _safe_has_table(sql, "projects"):
+            for prj_id in entities.project_ids:
+                res = self._execute_source_call(
+                    source="sql",
+                    operation=f"project_detail:{prj_id}",
+                    fn=lambda pid=prj_id: sql.project_detail(pid),
+                    expected_error_type=SQLiteInvestigationError,
+                    outcomes=outcomes,
+                    errors_by_source=errors_by_source,
+                )
+                if res is not None:
+                    targeted_sql_results.append(res)
+
+        if entities.perm_ids and has_perm_table:
+            for perm_id in entities.perm_ids:
+                res = self._execute_source_call(
+                    source="sql",
+                    operation=f"role_permission_detail:{perm_id}",
+                    fn=lambda pid=perm_id: sql.role_permission_detail(pid),
+                    expected_error_type=SQLiteInvestigationError,
+                    outcomes=outcomes,
+                    errors_by_source=errors_by_source,
+                )
+                if res is not None:
+                    targeted_sql_results.append(res)
+
+        if entities.agency_ids:
+            for agency_id in entities.agency_ids:
+                res = self._execute_source_call(
+                    source="sql",
+                    operation=f"agency_detail:{agency_id}",
+                    fn=lambda aid=agency_id: sql.agency_detail(aid),
+                    expected_error_type=SQLiteInvestigationError,
+                    outcomes=outcomes,
+                    errors_by_source=errors_by_source,
+                )
+                if res is not None:
+                    targeted_sql_results.append(res)
+
+        if run_payout:
+            res = self._execute_source_call(
+                source="sql",
+                operation="unverified_paid_payouts",
+                fn=lambda: sql.unverified_paid_payouts(limit=limit),
+                expected_error_type=SQLiteInvestigationError,
+                outcomes=outcomes,
+                errors_by_source=errors_by_source,
+            )
+            if res is not None:
+                broad_sql_results.append(res)
+
+        if _INCIDENT_SQL_RE.search(question) and not entities.incident_ids and _safe_has_table(sql, "incidents"):
+            res = self._execute_source_call(
+                source="sql",
+                operation="incidents_list",
+                fn=lambda: sql.incidents_list(limit=limit),
+                expected_error_type=SQLiteInvestigationError,
+                outcomes=outcomes,
+                errors_by_source=errors_by_source,
+            )
+            if res is not None:
+                broad_sql_results.append(res)
+
+        if (
+            _DMCA_SQL_RE.search(question)
+            and not entities.strike_ids
+            and not all_target_creators
+            and has_dmca_table
+        ):
+            res = self._execute_source_call(
+                source="sql",
+                operation="dmca_strikes_list",
+                fn=lambda: sql.dmca_strikes_list(limit=limit),
+                expected_error_type=SQLiteInvestigationError,
+                outcomes=outcomes,
+                errors_by_source=errors_by_source,
+            )
+            if res is not None:
+                broad_sql_results.append(res)
+
+        if _PROJECT_SQL_RE.search(question) and not entities.project_ids and _safe_has_table(sql, "projects"):
+            res = self._execute_source_call(
+                source="sql",
+                operation="projects_list",
+                fn=lambda: sql.projects_list(limit=limit),
+                expected_error_type=SQLiteInvestigationError,
+                outcomes=outcomes,
+                errors_by_source=errors_by_source,
+            )
+            if res is not None:
+                broad_sql_results.append(res)
+
+        if _AGENCY_SQL_RE.search(question) and not entities.agency_ids:
+            res = self._execute_source_call(
+                source="sql",
+                operation="agencies_list",
+                fn=lambda: sql.agencies_list(limit=limit),
+                expected_error_type=SQLiteInvestigationError,
+                outcomes=outcomes,
+                errors_by_source=errors_by_source,
+            )
+            if res is not None:
+                broad_sql_results.append(res)
+
+        return sql
+
+    def _run_discovered_sql_followups(
+        self,
+        *,
+        sql: SQLiteReadOnlyInvestigator,
+        discovered: _DiscoveredSqlEntities,
+        limit: int | None,
+        targeted_sql_results: list[SQLQueryResult],
+        emitted_ids: set[str],
+        outcomes: list[SourceOutcome],
+        errors_by_source: dict[str, list[str]],
+    ) -> None:
+        has_dmca_table = _safe_has_table(sql, "dmca_strikes")
+        has_perm_table = _safe_has_table(sql, "role_permissions")
+
+        for payout_id in discovered.payouts[:5]:
+            if f"sql:payouts:{payout_id}" in emitted_ids:
+                continue
+            res = self._execute_source_call(
+                source="sql",
+                operation=f"payout_detail:{payout_id}",
+                fn=lambda pid=payout_id: sql.payout_detail(pid),
+                expected_error_type=SQLiteInvestigationError,
+                outcomes=outcomes,
+                errors_by_source=errors_by_source,
+            )
+            if res is not None:
+                targeted_sql_results.append(res)
+                emitted_ids.update(ev.evidence_id for ev in res.evidences)
+
+        for creator_id in discovered.creators[:5]:
+            if f"sql:creators:{creator_id}" in emitted_ids:
+                continue
+            ops: list[tuple[str, Callable[[], SQLQueryResult]]] = [
+                (f"creator_overview:{creator_id}", lambda cid=creator_id: sql.creator_overview(cid)),
+                (
+                    f"creator_payouts:{creator_id}",
+                    lambda cid=creator_id: sql.creator_payouts(cid, limit=limit),
+                ),
+                (
+                    f"fraud_overrides_by_creator:{creator_id}",
+                    lambda cid=creator_id: sql.fraud_overrides_by_creator(cid, limit=limit),
+                ),
+            ]
+            if has_dmca_table:
+                ops.append(
+                    (
+                        f"dmca_strikes_by_creator:{creator_id}",
+                        lambda cid=creator_id: sql.dmca_strikes_by_creator(cid, limit=limit),
+                    )
+                )
+            for op_name, fn in ops:
+                res = self._execute_source_call(
+                    source="sql",
+                    operation=op_name,
+                    fn=fn,
+                    expected_error_type=SQLiteInvestigationError,
+                    outcomes=outcomes,
+                    errors_by_source=errors_by_source,
+                )
+                if res is not None:
+                    targeted_sql_results.append(res)
+                    emitted_ids.update(ev.evidence_id for ev in res.evidences)
+
+        for emp_id in discovered.employees[:5]:
+            if f"sql:employees:{emp_id}" not in emitted_ids:
+                emp = self._execute_source_call(
+                    source="sql",
+                    operation=f"employee_profile:{emp_id}",
+                    fn=lambda eid=emp_id: sql.employee_profile(eid),
+                    expected_error_type=SQLiteInvestigationError,
+                    outcomes=outcomes,
+                    errors_by_source=errors_by_source,
+                )
+                if emp is not None:
+                    targeted_sql_results.append(emp)
+                    emitted_ids.update(ev.evidence_id for ev in emp.evidences)
+            if has_perm_table and not any(f":{emp_id}" in op.operation and "role_permissions" in op.operation for op in outcomes):
+                perms = self._execute_source_call(
+                    source="sql",
+                    operation=f"role_permissions_by_employee:{emp_id}",
+                    fn=lambda eid=emp_id: sql.role_permissions_by_employee(eid, limit=limit),
+                    expected_error_type=SQLiteInvestigationError,
+                    outcomes=outcomes,
+                    errors_by_source=errors_by_source,
+                )
+                if perms is not None:
+                    targeted_sql_results.append(perms)
+                    emitted_ids.update(ev.evidence_id for ev in perms.evidences)
+
+        if discovered.incidents and _safe_has_table(sql, "incidents"):
+            for inc_id in discovered.incidents[:3]:
+                if f"sql:incidents:{inc_id}" in emitted_ids:
+                    continue
+                res = self._execute_source_call(
+                    source="sql",
+                    operation=f"incident_detail:{inc_id}",
+                    fn=lambda iid=inc_id: sql.incident_detail(iid),
+                    expected_error_type=SQLiteInvestigationError,
+                    outcomes=outcomes,
+                    errors_by_source=errors_by_source,
+                )
+                if res is not None:
+                    targeted_sql_results.append(res)
+                    emitted_ids.update(ev.evidence_id for ev in res.evidences)
+
+        if discovered.strikes and has_dmca_table:
+            for str_id in discovered.strikes[:5]:
+                if f"sql:dmca_strikes:{str_id}" in emitted_ids:
+                    continue
+                res = self._execute_source_call(
+                    source="sql",
+                    operation=f"dmca_strike_detail:{str_id}",
+                    fn=lambda sid=str_id: sql.dmca_strike_detail(sid),
+                    expected_error_type=SQLiteInvestigationError,
+                    outcomes=outcomes,
+                    errors_by_source=errors_by_source,
+                )
+                if res is not None:
+                    targeted_sql_results.append(res)
+                    emitted_ids.update(ev.evidence_id for ev in res.evidences)
+
+        if discovered.txns and _safe_has_table(sql, "transactions"):
+            for txn_id in discovered.txns[:5]:
+                if f"sql:transactions:{txn_id}" in emitted_ids:
+                    continue
+                res = self._execute_source_call(
+                    source="sql",
+                    operation=f"transaction_detail:{txn_id}",
+                    fn=lambda tid=txn_id: sql.transaction_detail(tid),
+                    expected_error_type=SQLiteInvestigationError,
+                    outcomes=outcomes,
+                    errors_by_source=errors_by_source,
+                )
+                if res is not None:
+                    targeted_sql_results.append(res)
+                    emitted_ids.update(ev.evidence_id for ev in res.evidences)
+
+    def _run_ip_followups(
+        self,
+        *,
+        discovered_ips: tuple[str, ...],
+        sql: SQLiteReadOnlyInvestigator | None,
+        logs: LogInvestigator | None,
+        limit: int | None,
+        targeted_sql_results: list[SQLQueryResult],
+        log_results: list[LogQueryResult | BucketExposureResult],
+        outcomes: list[SourceOutcome],
+        errors_by_source: dict[str, list[str]],
+    ) -> None:
+        resolved_logs = logs
+        if resolved_logs is None:
+            try:
+                resolved_logs = self._get_log_investigator()
+            except LogInvestigationError:
+                resolved_logs = None
+
+        has_perm_table = _safe_has_table(sql, "role_permissions") if sql is not None else False
+        for ip_addr in discovered_ips[:3]:
+            if sql is not None:
+                emp = self._execute_source_call(
+                    source="sql",
+                    operation=f"employee_by_ip:{ip_addr}",
+                    fn=lambda ip=ip_addr: sql.employee_by_ip(ip),
+                    expected_error_type=SQLiteInvestigationError,
+                    outcomes=outcomes,
+                    errors_by_source=errors_by_source,
+                )
+                if emp is not None:
+                    targeted_sql_results.append(emp)
+                    if has_perm_table:
+                        for row in emp.rows:
+                            eid = row.get("emp_id")
+                            if isinstance(eid, str) and eid.strip():
+                                perms = self._execute_source_call(
+                                    source="sql",
+                                    operation=f"role_permissions_by_employee:{eid}",
+                                    fn=lambda emp_id=eid: sql.role_permissions_by_employee(
+                                        emp_id, limit=limit
+                                    ),
+                                    expected_error_type=SQLiteInvestigationError,
+                                    outcomes=outcomes,
+                                    errors_by_source=errors_by_source,
+                                )
+                                if perms is not None:
+                                    targeted_sql_results.append(perms)
+            if resolved_logs is not None:
+                log_res = self._execute_source_call(
+                    source="log",
+                    operation=f"log_events_by_entity:{ip_addr}",
+                    fn=lambda ip=ip_addr: resolved_logs.log_events_by_entity(ip, limit=limit),
+                    expected_error_type=LogInvestigationError,
+                    outcomes=outcomes,
+                    errors_by_source=errors_by_source,
+                )
+                if log_res is not None:
+                    log_results.append(log_res)
 
     def _run_log_steps(
         self,
@@ -622,7 +964,7 @@ class InvestigationOrchestrator:
         log_results: list[LogQueryResult | BucketExposureResult],
         outcomes: list[SourceOutcome],
         errors_by_source: dict[str, list[str]],
-    ) -> None:
+    ) -> LogInvestigator | None:
         logs = self._execute_source_call(
             source="log",
             operation="init",
@@ -632,7 +974,7 @@ class InvestigationOrchestrator:
             errors_by_source=errors_by_source,
         )
         if logs is None:
-            return
+            return None
         outcomes.pop()
 
         if run_s3:
@@ -667,6 +1009,7 @@ class InvestigationOrchestrator:
             )
             if res is not None:
                 log_results.append(res)
+        return logs
 
     def _run_csv_steps(
         self,
@@ -904,6 +1247,10 @@ def _extract_entities(question: str) -> _ExtractedEntities:
     txn_ids = tuple(dict.fromkeys(m.upper() for m in _TXN_ID_RE.findall(question)))
     viewer_ids = tuple(dict.fromkeys(m.upper() for m in _VIEWER_ID_RE.findall(question)))
     gateway_refs = tuple(dict.fromkeys(m.upper() for m in _GATEWAY_REF_RE.findall(question)))
+    strike_ids = tuple(dict.fromkeys(m.upper() for m in _STRIKE_ID_RE.findall(question)))
+    project_ids = tuple(dict.fromkeys(m.upper() for m in _PROJECT_ID_RE.findall(question)))
+    perm_ids = tuple(dict.fromkeys(m.upper() for m in _PERM_ID_RE.findall(question)))
+    agency_ids = tuple(dict.fromkeys(m.upper() for m in _AGENCY_ID_RE.findall(question)))
     ip_addresses = tuple(dict.fromkeys(_IPV4_RE.findall(question)))
     bucket_match = _S3_BUCKET_RE.search(question)
     bucket = bucket_match.group(1).lower() if bucket_match else None
@@ -917,6 +1264,10 @@ def _extract_entities(question: str) -> _ExtractedEntities:
         txn_ids=txn_ids,
         viewer_ids=viewer_ids,
         gateway_refs=gateway_refs,
+        strike_ids=strike_ids,
+        project_ids=project_ids,
+        perm_ids=perm_ids,
+        agency_ids=agency_ids,
     )
 
 
@@ -933,15 +1284,45 @@ def _classify_route(
     run_gateway_csv = bool(
         entities.txn_ids or entities.gateway_refs or _GATEWAY_CSV_RE.search(question)
     )
+    has_domain_sql_keyword = bool(
+        _DMCA_SQL_RE.search(question)
+        or _INCIDENT_SQL_RE.search(question)
+        or _PROJECT_SQL_RE.search(question)
+        or _AGENCY_SQL_RE.search(question)
+        or _PERMISSION_SQL_RE.search(question)
+        or _TRANSACTION_SQL_RE.search(question)
+    )
+    has_s3_sql_context = bool(
+        entities.incident_ids
+        or entities.emp_ids
+        or entities.ip_addresses
+        or entities.creator_ids
+        or entities.payout_ids
+    )
 
     if is_payout and is_s3:
         return "hybrid_fallback", True, True, True, True, run_gifting_csv, run_gateway_csv
+    if is_s3 and has_s3_sql_context:
+        return "hybrid_fallback", False, True, True, True, run_gifting_csv, run_gateway_csv
     if is_payout:
         return "payout_kyc", True, False, True, False, run_gifting_csv, run_gateway_csv
     if is_s3:
         return "s3_exposure", False, True, False, True, run_gifting_csv, run_gateway_csv
-    if entities.has_structured_entities or run_gifting_csv or run_gateway_csv:
-        run_sql = bool(entities.creator_ids or entities.payout_ids or entities.emp_ids)
+    if entities.has_structured_entities or run_gifting_csv or run_gateway_csv or has_domain_sql_keyword:
+        run_sql = bool(
+            entities.creator_ids
+            or entities.payout_ids
+            or entities.emp_ids
+            or entities.incident_ids
+            or entities.ip_addresses
+            or entities.txn_ids
+            or entities.viewer_ids
+            or entities.strike_ids
+            or entities.project_ids
+            or entities.perm_ids
+            or entities.agency_ids
+            or has_domain_sql_keyword
+        )
         run_log = bool(
             entities.emp_ids
             or entities.ip_addresses
@@ -975,6 +1356,69 @@ def _collect_sql_evidence_ids(sql_results: list[SQLQueryResult]) -> set[str]:
     return {ev.evidence_id for res in sql_results for ev in res.evidences}
 
 
+def _safe_has_table(sql: SQLiteReadOnlyInvestigator, table_name: str) -> bool:
+    try:
+        return sql.has_table(table_name)
+    except SQLiteInvestigationError:
+        return False
+
+
+@dataclass(frozen=True)
+class _DiscoveredSqlEntities:
+    creators: tuple[str, ...] = ()
+    payouts: tuple[str, ...] = ()
+    employees: tuple[str, ...] = ()
+    incidents: tuple[str, ...] = ()
+    strikes: tuple[str, ...] = ()
+    txns: tuple[str, ...] = ()
+
+    @property
+    def any_found(self) -> bool:
+        return bool(
+            self.creators
+            or self.payouts
+            or self.employees
+            or self.incidents
+            or self.strikes
+            or self.txns
+        )
+
+
+def _extract_discovered_internal_ips(
+    *,
+    entities: _ExtractedEntities,
+    log_results: list[LogQueryResult | BucketExposureResult],
+    semantic_results: list[SemanticSearchResult],
+) -> tuple[str, ...]:
+    already = set(entities.ip_addresses)
+    discovered: list[str] = []
+
+    def _add_ip(candidate: object) -> None:
+        if not isinstance(candidate, str):
+            return
+        ip = candidate.strip()
+        if _INTERNAL_ACTOR_IP_RE.fullmatch(ip) and ip != "10.0.0.1" and ip not in already and ip not in discovered:
+            discovered.append(ip)
+
+    for log_res in log_results:
+        records = getattr(log_res, "records", ())
+        for rec in records:
+            if isinstance(rec, Mapping):
+                _add_ip(rec.get("actor_ip"))
+                _add_ip(rec.get("ip"))
+        exposure_evs = getattr(log_res, "exposure_evidences", ())
+        for ev in exposure_evs:
+            for ip in _IPV4_RE.findall(ev.content):
+                _add_ip(ip)
+
+    for sem_res in semantic_results:
+        for ev in sem_res.evidences:
+            for ip in _IPV4_RE.findall(ev.content):
+                _add_ip(ip)
+
+    return tuple(discovered)
+
+
 def _extract_discovered_sql_entities(
     *,
     entities: _ExtractedEntities,
@@ -982,10 +1426,13 @@ def _extract_discovered_sql_entities(
     broad_sql_results: list[SQLQueryResult] = (),  # type: ignore[assignment]
     semantic_results: list[SemanticSearchResult],
     emitted_ids: set[str],
-) -> tuple[tuple[str, ...], tuple[str, ...], tuple[str, ...]]:
+) -> _DiscoveredSqlEntities:
     discovered_creators: list[str] = []
     discovered_payouts: list[str] = []
     discovered_employees: list[str] = []
+    discovered_incidents: list[str] = []
+    discovered_strikes: list[str] = []
+    discovered_txns: list[str] = []
 
     def _add_creator(cid: str) -> None:
         normalized = cid.upper()
@@ -1002,18 +1449,47 @@ def _extract_discovered_sql_entities(
         if f"sql:employees:{normalized}" not in emitted_ids and normalized not in discovered_employees:
             discovered_employees.append(normalized)
 
+    def _add_incident(iid: str) -> None:
+        normalized = iid.upper()
+        if f"sql:incidents:{normalized}" not in emitted_ids and normalized not in discovered_incidents:
+            discovered_incidents.append(normalized)
+
+    def _add_strike(sid: str) -> None:
+        normalized = sid.upper()
+        if f"sql:dmca_strikes:{normalized}" not in emitted_ids and normalized not in discovered_strikes:
+            discovered_strikes.append(normalized)
+
+    def _add_txn(tid: str) -> None:
+        normalized = tid.upper()
+        if f"sql:transactions:{normalized}" not in emitted_ids and normalized not in discovered_txns:
+            discovered_txns.append(normalized)
+
     for sql_res in (*targeted_sql_results, *broad_sql_results):
         for row in sql_res.rows:
-            for key in ("approver_manager_id", "analyst_manager_id", "manager_id", "channel_updated_by"):
+            for key in (
+                "approver_manager_id",
+                "analyst_manager_id",
+                "owner_manager_id",
+                "lead_manager_id",
+                "manager_id",
+                "channel_updated_by",
+                "owner_id",
+                "lead_emp_id",
+            ):
                 val = row.get(key)
                 if isinstance(val, str) and _EMP_ID_RE.fullmatch(val.strip()):
                     _add_emp(val.strip())
 
-    focus_tokens: list[str] = [*entities.creator_ids, *entities.payout_ids, *entities.emp_ids]
+    focus_tokens: list[str] = [
+        *entities.creator_ids,
+        *entities.payout_ids,
+        *entities.emp_ids,
+        *entities.incident_ids,
+    ]
     if not focus_tokens:
         for sql_res in broad_sql_results:
             for row in sql_res.rows:
-                for key in ("creator_id", "payout_id"):
+                for key in ("creator_id", "payout_id", "incident_id", "emp_id"):
                     val = row.get(key)
                     if isinstance(val, str) and val.strip():
                         focus_tokens.append(val.strip().upper())
@@ -1032,8 +1508,21 @@ def _extract_discovered_sql_entities(
                 _add_payout(pid)
             for eid in _EMP_ID_RE.findall(ev.content):
                 _add_emp(eid)
+            for iid in _INCIDENT_ID_RE.findall(ev.content):
+                _add_incident(iid)
+            for sid in _STRIKE_ID_RE.findall(ev.content):
+                _add_strike(sid)
+            for tid in _TXN_ID_RE.findall(ev.content):
+                _add_txn(tid)
 
-    return tuple(discovered_creators), tuple(discovered_payouts), tuple(discovered_employees)
+    return _DiscoveredSqlEntities(
+        creators=tuple(discovered_creators),
+        payouts=tuple(discovered_payouts),
+        employees=tuple(discovered_employees),
+        incidents=tuple(discovered_incidents),
+        strikes=tuple(discovered_strikes),
+        txns=tuple(discovered_txns),
+    )
 
 
 def _iter_metadata_text(value: object) -> list[str]:
@@ -1060,6 +1549,10 @@ def _build_question_entity_patterns(entities: _ExtractedEntities) -> tuple[re.Pa
         *entities.txn_ids,
         *entities.viewer_ids,
         *entities.gateway_refs,
+        *entities.strike_ids,
+        *entities.project_ids,
+        *entities.perm_ids,
+        *entities.agency_ids,
         *entities.ip_addresses,
     ]
     if entities.bucket:
