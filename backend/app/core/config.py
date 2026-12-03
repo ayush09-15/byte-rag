@@ -32,10 +32,12 @@ class Settings(BaseSettings):
     cohere_chat_timeout_seconds: float = 45.0
     cohere_chat_max_tokens: int = 2048
     cohere_chat_temperature: float = 0.0
+    cohere_max_evidences_in_prompt: int = 30
     gemini_chat_model: str = "gemini-2.5-flash"
     gemini_chat_timeout_seconds: float = 45.0
     gemini_chat_max_tokens: int = 2048
     gemini_chat_temperature: float = 0.0
+    gemini_max_evidences_in_prompt: int = 160
 
     model_config = SettingsConfigDict(
         env_file=REPO_ROOT / ".env",
@@ -55,9 +57,11 @@ class Settings(BaseSettings):
         "cohere_chat_timeout_seconds",
         "cohere_chat_max_tokens",
         "cohere_chat_temperature",
+        "cohere_max_evidences_in_prompt",
         "gemini_chat_timeout_seconds",
         "gemini_chat_max_tokens",
         "gemini_chat_temperature",
+        "gemini_max_evidences_in_prompt",
         mode="before",
     )
     @classmethod
@@ -73,11 +77,16 @@ class Settings(BaseSettings):
             raise ValueError("Chat timeout_seconds must be a finite number > 0.")
         return float(value)
 
-    @field_validator("cohere_chat_max_tokens", "gemini_chat_max_tokens")
+    @field_validator(
+        "cohere_chat_max_tokens",
+        "gemini_chat_max_tokens",
+        "cohere_max_evidences_in_prompt",
+        "gemini_max_evidences_in_prompt",
+    )
     @classmethod
-    def _validate_max_tokens(cls, value: int) -> int:
+    def _validate_positive_int_setting(cls, value: int) -> int:
         if isinstance(value, bool) or value <= 0:
-            raise ValueError("Chat max_tokens must be a positive integer.")
+            raise ValueError("Integer limit setting must be a positive integer.")
         return int(value)
 
     @field_validator("cohere_chat_temperature", "gemini_chat_temperature")
@@ -86,6 +95,13 @@ class Settings(BaseSettings):
         if isinstance(value, bool) or not math.isfinite(value) or value < 0:
             raise ValueError("Chat temperature must be a finite number >= 0.")
         return float(value)
+
+    @property
+    def max_evidences_in_prompt(self) -> int:
+        """Return the prompt evidence budget for the configured chat provider."""
+        if self.chat_provider.strip().lower() == "gemini":
+            return self.gemini_max_evidences_in_prompt
+        return self.cohere_max_evidences_in_prompt
 
     @property
     def repo_root(self) -> Path:

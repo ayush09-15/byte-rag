@@ -8,9 +8,12 @@ from app.generation import (
     AnswerGenerator,
     ChatProvider,
     ChatProviderError,
+    GeminiChatProvider,
     GeneratedAnswer,
     create_chat_provider,
 )
+from app.generation.answer_generator import DEFAULT_MAX_EVIDENCES_IN_PROMPT
+from app.generation.gemini_provider import DEFAULT_GEMINI_MAX_EVIDENCES_IN_PROMPT
 from app.retrieval import (
     InvestigationError,
     InvestigationOrchestrator,
@@ -111,5 +114,16 @@ class InvestigationService:
 
     def _get_answer_generator(self) -> AnswerGenerator:
         if self._answer_generator is None:
-            self._answer_generator = AnswerGenerator(self._get_chat_provider())
+            chat_provider = self._get_chat_provider()
+            self._answer_generator = AnswerGenerator(
+                chat_provider,
+                max_evidences=self._resolve_max_evidences(chat_provider),
+            )
         return self._answer_generator
+
+    def _resolve_max_evidences(self, chat_provider: ChatProvider) -> int:
+        if self._settings is not None:
+            return self._settings.max_evidences_in_prompt
+        if isinstance(chat_provider, GeminiChatProvider):
+            return DEFAULT_GEMINI_MAX_EVIDENCES_IN_PROMPT
+        return DEFAULT_MAX_EVIDENCES_IN_PROMPT
